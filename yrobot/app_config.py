@@ -1,8 +1,8 @@
-"""Persistent, non-secret settings for the Reachy Mini app dashboard.
+"""Persistent dashboard settings for the Reachy Mini app.
 
 The daemon environment remains authoritative. Dashboard values are stored in
-the robot user's config directory and fill only variables that the daemon did
-not provide, so managed deployments can keep controlling YRobot centrally.
+the robot user's config directory (with ``0o600`` permissions because ``api_key``
+is optional here) and fill only variables that the daemon did not provide.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, HTTPException
 
@@ -27,11 +28,13 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "yrobot" / "settings.json"
 FIELD_TO_ENV = {
     "gateway_url": "YROBOT_REALTIME_URL",
     "tls_verify": "YROBOT_TLS_VERIFY",
-    "video_enabled": "YROBOT_SEND_VIDEO",
+    "video_enabled": "YROBOT_REALTIME_MODE",
     "proactive_enabled": "YROBOT_PROACTIVE",
     "persona": "YROBOT_PERSONA",
 }
 REQUIRED_FIELDS = frozenset(FIELD_TO_ENV)
+OPTIONAL_FIELDS = frozenset({"api_key"})
+ALLOWED_FIELDS = REQUIRED_FIELDS | OPTIONAL_FIELDS
 
 
 def _require_bool(document: Mapping[str, Any], name: str) -> bool:
@@ -41,11 +44,16 @@ def _require_bool(document: Mapping[str, Any], name: str) -> bool:
     return value
 
 
-def validate_document(document: Mapping[str, Any]) -> dict[str, str | bool]:
-    """Normalize one complete settings form into its persisted representation."""
-    if set(document) != REQUIRED_FIELDS:
-        missing = sorted(REQUIRED_FIELDS - set(document))
-        unknown = sorted(set(document) - REQUIRED_FIELDS)
+def validate_document(
+    document: Mapping[str, Any],
+    *,
+    existing_api_key: str | None = None,
+) -> dict[str, str | bool]:
+    """Normalize one settings form into its persisted representation."""
+    keys = set(document)
+    missing = sorted(REQUIRED_FIELDS - keys)
+    unknown = sorted(keys - ALLOWED_FIELDS)
+    if missing or unknown:
         detail = []
         if missing:
             detail.append(f"missing: {', '.join(missing)}")
@@ -69,23 +77,32 @@ def validate_document(document: Mapping[str, Any]) -> dict[str, str | bool]:
     if len(persona) > 240:
         raise ValueError("persona must be at most 240 characters")
 
+    raw_key = document.get("api_key")
+    if raw_key is not None and not isinstance(raw_key, str):
+        raise ValueError("api_key must be a string")
+    api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else existing_api_key
+
     url = normalize_url(raw_url.strip(), mode="video" if video else "audio")
     settings_env = {
         "YROBOT_REALTIME_URL": url,
         "YROBOT_TLS_VERIFY": "1" if tls_verify else "0",
-        "YROBOT_SEND_VIDEO": "1" if video else "0",
         "YROBOT_PROACTIVE": "1" if proactive and video else "0",
         "YROBOT_PERSONA": persona,
     }
-    # Exercise the same cross-field validation used by the actual app.
+    if api_key:
+        settings_env["MAP_API_KEY"] = api_key
     Settings.from_env(settings_env)
-    return {
+
+    persisted: dict[str, str | bool] = {
         "gateway_url": url,
         "tls_verify": tls_verify,
         "video_enabled": video,
         "proactive_enabled": proactive and video,
         "persona": persona,
     }
+    if api_key:
+        persisted["api_key"] = api_key
+    return persisted
 
 
 class AppConfig:
@@ -113,13 +130,16 @@ class AppConfig:
     def as_environment(document: Mapping[str, str | bool]) -> dict[str, str]:
         if not document:
             return {}
-        return {
+        env = {
             "YROBOT_REALTIME_URL": str(document["gateway_url"]),
             "YROBOT_TLS_VERIFY": "1" if document["tls_verify"] else "0",
-            "YROBOT_SEND_VIDEO": "1" if document["video_enabled"] else "0",
             "YROBOT_PROACTIVE": "1" if document["proactive_enabled"] else "0",
             "YROBOT_PERSONA": str(document["persona"]),
         }
+        api_key = document.get("api_key")
+        if isinstance(api_key, str) and api_key.strip():
+            env["MAP_API_KEY"] = api_key.strip()
+        return env
 
     def effective_environment(self, environ: Mapping[str, str]) -> dict[str, str]:
         """Merge persisted values below the daemon/process environment."""
@@ -132,8 +152,17 @@ class AppConfig:
         settings = Settings.from_env(effective)
         persona = effective.get("YROBOT_PERSONA", DEFAULT_PERSONA).strip()
         overrides = [field for field, env_name in FIELD_TO_ENV.items() if env_name in environ]
+        if (
+            "video_enabled" not in overrides
+            and "YROBOT_REALTIME_URL" in environ
+            and "mode" in parse_qs(urlsplit(environ["YROBOT_REALTIME_URL"]).query)
+        ):
+            overrides.append("video_enabled")
+        if "MAP_API_KEY" in environ:
+            overrides.append("api_key")
         return {
             "gateway_url": settings.url,
+            "api_key_configured": bool(settings.api_key),
             "tls_verify": settings.tls_verify,
             "video_enabled": settings.send_video,
             "proactive_enabled": settings.proactive_enabled,
@@ -143,12 +172,12 @@ class AppConfig:
         }
 
     def save(self, document: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
-        normalized = validate_document(document)
-        # Validate the saved values on their own even when daemon variables
-        # will take precedence at the next launch.
-        validation_env = dict(environ)
-        validation_env.update(self.as_environment(normalized))
-        Settings.from_env(validation_env)
+        existing = self.load().get("api_key")
+        existing_key = existing if isinstance(existing, str) else None
+        normalized = validate_document(document, existing_api_key=existing_key)
+        merged = self.as_environment(normalized)
+        merged.update(environ)
+        Settings.from_env(merged)
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(

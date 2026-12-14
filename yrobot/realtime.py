@@ -1,12 +1,13 @@
-"""MiniCPM-o 4.5 realtime gateway client.
+"""MiniCPM-o-4.5-Realtime MAP API client.
 
-Protocol (verified against https://minicpmo45.modelbest.cn/docs/en/realtime-api/):
+Protocol (https://platform.modelbest.cn/console/models/MiniCPM-o-4.5-Realtime):
 
-    connect  ?mode={audio|video}
+    connect  wss://api.modelbest.cn/v1/realtime?mode={audio|video}&model=MiniCPM-o-4.5-Realtime
+             Header: Authorization: Bearer <MAP_API_KEY>
       <- session.queued / session.queue_update      (position in line)
       <- session.queue_done                          (worker assigned)
-      -> session.init {system_prompt, config}
-      <- session.created                             (~14 s: server model reset)
+      -> session.init {system_prompt, config, voice?}
+      <- session.created                             (server model ready)
       -> input.append {audio, input_id, force_listen?}        every 1 s
                        + video_frames only in mode=video
       <- response.output.delta kind in {listen,text,audio}
@@ -30,15 +31,16 @@ import wave
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 from websockets.sync.client import connect
 
-from yrobot.config import Settings
+from yrobot.audio import StreamResampler
+from yrobot.config import MAP_HOSTS, Settings
 
 logger = logging.getLogger(__name__)
 
-DOWNLINK_RATE = 24_000
 UPLINK_RATE = 16_000
 UPLINK_UNIT_SAMPLES = UPLINK_RATE
 
@@ -72,13 +74,14 @@ def encode_reference_wav(path: str) -> str:
         raise ValueError("reference WAV is empty")
     pcm = pcm[:usable].reshape(-1, channels).mean(axis=1)
     if rate != UPLINK_RATE:
-        count = max(1, round(len(pcm) * UPLINK_RATE / rate))
-        positions = np.arange(count, dtype=np.float64) * rate / UPLINK_RATE
-        pcm = np.interp(positions, np.arange(len(pcm)), pcm).astype(np.float32)
+        pcm = StreamResampler(rate, UPLINK_RATE).process(pcm)
+    if len(pcm) == 0:
+        raise ValueError("reference WAV is empty")
     return base64.b64encode(pcm.astype("<f4", copy=False).tobytes()).decode()
 
 
-def _voice_payload(settings: Settings) -> dict[str, str]:
+def prepare_voice_payload(settings: Settings) -> dict[str, str]:
+    """Encode configured reference audio clips once for session reuse."""
     voice: dict[str, str] = {}
     if settings.ref_audio_path:
         voice["ref_audio_base64"] = encode_reference_wav(settings.ref_audio_path)
@@ -87,7 +90,11 @@ def _voice_payload(settings: Settings) -> dict[str, str]:
     return voice
 
 
-def build_session_payload(settings: Settings, system_prompt: str | None = None) -> dict:
+def build_session_payload(
+    settings: Settings,
+    system_prompt: str | None = None,
+    voice_payload: dict[str, str] | None = None,
+) -> dict:
     """Build the documented ``session.init.payload`` object.
 
     Keeping protocol construction outside the socket lifecycle makes the
@@ -97,7 +104,7 @@ def build_session_payload(settings: Settings, system_prompt: str | None = None) 
         "system_prompt": system_prompt or settings.effective_system_prompt,
         "config": {"length_penalty": settings.length_penalty},
     }
-    voice = _voice_payload(settings)
+    voice = prepare_voice_payload(settings) if voice_payload is None else dict(voice_payload)
     if voice:
         payload["voice"] = voice
     return payload
@@ -168,37 +175,65 @@ class RealtimeClient:
         on_closed: Callable[[str], None],
         *,
         system_prompt: str | None = None,
+        voice_payload: dict[str, str] | None = None,
     ) -> None:
         self._settings = settings
         self._on_delta = on_delta
         self._on_closed = on_closed
         self._ws = None
         self._send_lock = threading.Lock()
+        self._state_cv = threading.Condition()
         self._queue_done = threading.Event()
         self._created = threading.Event()
         self._closed_once = threading.Event()
+        self._close_reason = ""
         self._system_prompt = system_prompt or settings.effective_system_prompt
+        self._voice_payload = voice_payload
         self.session_id = ""
 
-    def open(self, timeout: float = 120.0) -> None:
+    def open(
+        self,
+        timeout: float = 120.0,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         """Connect, pass the queue, init the session and await creation."""
+        if stop_event is not None and stop_event.is_set():
+            self.close("user_stop")
+            raise InterruptedError("session open cancelled")
         s = self._settings
+        host = urlsplit(s.url).hostname
+        if host in MAP_HOSTS and not s.api_key:
+            raise ValueError(
+                "MAP_API_KEY is required for MiniCPM-o-4.5-Realtime "
+                "(obtain one at https://platform.modelbest.cn/console/models/MiniCPM-o-4.5-Realtime)"
+            )
         ssl_ctx: ssl.SSLContext | None = None
         if s.url.startswith("wss://"):
             ssl_ctx = ssl.create_default_context()
             if not s.tls_verify:
                 ssl_ctx.check_hostname = False
                 ssl_ctx.verify_mode = ssl.CERT_NONE
+        connect_kwargs: dict = {
+            "ssl": ssl_ctx,
+            "open_timeout": 30,
+            "max_size": 32 * 1024 * 1024,
+        }
+        if s.api_key:
+            connect_kwargs["additional_headers"] = {"Authorization": f"Bearer {s.api_key}"}
         t0 = time.monotonic()
-        self._ws = connect(s.url, ssl=ssl_ctx, open_timeout=30, max_size=32 * 1024 * 1024)
+        self._ws = connect(s.url, **connect_kwargs)
         threading.Thread(target=self._receiver, name="yrobot-recv", daemon=True).start()
 
-        if not self._wait_queue(timeout):
-            raise TimeoutError("gateway queue timeout")
-        payload = build_session_payload(s, self._system_prompt)
-        self._send({"type": "session.init", "payload": payload})
-        if not self._created.wait(timeout):
-            raise TimeoutError("session.created timeout")
+        deadline = t0 + timeout
+        self._wait_for_ready(self._queue_done, "gateway queue timeout", deadline, stop_event)
+        payload = build_session_payload(s, self._system_prompt, voice_payload=self._voice_payload)
+        try:
+            self._send({"type": "session.init", "payload": payload})
+        except Exception as exc:
+            if self._closed_once.is_set():
+                raise ConnectionError(f"gateway closed before ready: {self._close_reason}") from exc
+            raise
+        self._wait_for_ready(self._created, "session.created timeout", deadline, stop_event)
         logger.info("session %s ready in %.1f s", self.session_id, time.monotonic() - t0)
 
     def send_chunk(
@@ -248,8 +283,30 @@ class RealtimeClient:
         with self._send_lock:
             self._ws.send(json.dumps(message))
 
-    def _wait_queue(self, timeout: float) -> bool:
-        return self._queue_done.wait(timeout)
+    def _wait_for_ready(
+        self,
+        event: threading.Event,
+        timeout_msg: str,
+        deadline: float,
+        stop_event: threading.Event | None,
+    ) -> None:
+        cancelled = False
+        with self._state_cv:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                if event.is_set():
+                    break
+                if self._closed_once.is_set():
+                    raise ConnectionError(f"gateway closed before ready: {self._close_reason}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(timeout_msg)
+                self._state_cv.wait(timeout=min(0.1, remaining))
+        if cancelled:
+            self.close("user_stop")
+            raise InterruptedError("session open cancelled")
 
     def _receiver(self) -> None:
         reason = "connection_lost"
@@ -279,19 +336,40 @@ class RealtimeClient:
                             "session that needs a gateway restart"
                         )
                 elif etype == "session.queue_done":
-                    self._queue_done.set()
+                    with self._state_cv:
+                        self._queue_done.set()
+                        self._state_cv.notify_all()
                 elif etype == "session.created":
-                    self.session_id = event.get("session_id", "")
-                    self._created.set()
+                    with self._state_cv:
+                        self.session_id = event.get("session_id", "")
+                        self._created.set()
+                        self._state_cv.notify_all()
                 elif etype == "session.closed":
                     reason = event.get("reason", "closed")
                     break
                 elif etype == "error":
-                    logger.error("gateway error: %s", event.get("error"))
+                    err = event.get("error")
+                    logger.error("gateway error: %s", err)
+                    if isinstance(err, dict):
+                        code = err.get("code", "")
+                        msg = err.get("message", "")
+                        detail = f"{code}: {msg}".strip(": ")
+                        if detail:
+                            reason = detail
+                    elif err:
+                        reason = str(err)
+                    if not self._created.is_set():
+                        break
         except Exception as exc:  # noqa: BLE001 — any transport failure ends the session
             logger.info("receiver ended: %s", exc)
-        if not self._closed_once.is_set():
-            self._closed_once.set()
+        fire_closed = False
+        with self._state_cv:
+            if not self._closed_once.is_set():
+                self._close_reason = reason
+                self._closed_once.set()
+                self._state_cv.notify_all()
+                fire_closed = True
+        if fire_closed:
             self._on_closed(reason)
 
 

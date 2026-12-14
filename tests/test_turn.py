@@ -8,7 +8,7 @@ def barge(gate: TurnGate, t: float) -> bool:
 
 
 def send_force(gate: TurnGate, input_id: str, t: float) -> None:
-    assert gate.chunk_force_listen(t) is True
+    assert gate.chunk_force_listen() is True
     gate.force_sent(input_id, t)
 
 
@@ -55,12 +55,12 @@ def test_text_branches_are_suppressed_until_safe_listen_boundary():
 def test_force_listen_stays_sticky_until_matching_ack():
     gate = TurnGate()
     barge(gate, 1.0)
-    assert gate.chunk_force_listen(1.1) is True
-    assert gate.chunk_force_listen(1.2) is True
+    assert gate.chunk_force_listen() is True
+    assert gate.chunk_force_listen() is True
     gate.force_sent("forced-1", 1.2)
-    assert gate.chunk_force_listen(1.3) is True
+    assert gate.chunk_force_listen() is True
     assert gate.model_listen(1.4, "forced-1") is True
-    assert gate.chunk_force_listen(1.5) is False
+    assert gate.chunk_force_listen() is False
 
 
 def test_new_user_speech_invalidates_an_earlier_listen_ack():
@@ -98,9 +98,9 @@ def test_listen_before_first_force_is_not_a_boundary():
 def test_reading_force_flag_does_not_fake_a_send():
     gate = TurnGate()
     barge(gate, 1.0)
-    assert gate.chunk_force_listen(1.05) is True  # packet may still be dropped
+    assert gate.chunk_force_listen() is True  # packet may still be dropped
     assert gate.model_listen(1.10, "dropped-packet") is False
-    assert gate.chunk_force_listen(1.20) is True
+    assert gate.chunk_force_listen() is True
 
 
 def test_wrong_input_id_cannot_ack_latest_force():
@@ -116,7 +116,7 @@ def test_missing_input_id_uses_causal_fallback_after_real_force():
     barge(gate, 1.0)
     send_force(gate, "forced-latest", 1.05)
     assert gate.model_listen(1.10, "") is True
-    assert gate.chunk_force_listen(1.20) is False
+    assert gate.chunk_force_listen() is False
 
 
 def test_latch_timeout_never_auto_releases_stale_output():
@@ -125,3 +125,65 @@ def test_latch_timeout_never_auto_releases_stale_output():
     assert gate.timed_out(1.0 + LATCH_CAP_S + 0.1)
     assert gate.model_audio(1.0 + LATCH_CAP_S + 0.2, "stale") is False
     assert gate.latched
+
+
+def test_long_continuous_speech_does_not_timeout_when_acked():
+    gate = TurnGate()
+    assert barge(gate, 1.0) is True
+    t = 1.0
+    for sec in range(25):
+        cap_t = t
+        for _ in range(50):
+            t += 0.02
+            gate.user_frame(voiced=True, robot_audible=False, now=t)
+            cap_t = t
+            assert gate.timed_out(t) is False
+        input_id = f"forced-{sec}"
+        assert gate.chunk_force_listen() is True
+        gate.force_sent(input_id, t, captured_at=cap_t)
+        assert gate.model_listen(t + 0.08, input_id) is True
+        assert gate.timed_out(t + 0.08) is False
+    # After final quiet period, new model output releases cleanly.
+    assert gate.model_audio(t + QUIET_S + 0.1, "new-answer") is True
+    assert not gate.latched
+
+
+def test_timeout_triggers_after_unacked_cap_when_gateway_stops_acking():
+    gate = TurnGate()
+    barge(gate, 1.0)
+    send_force(gate, "forced-1", 1.1)
+    assert gate.model_listen(1.2, "forced-1") is True
+    # Subsequent speech + forced send without ACK starts the unacked timer.
+    gate.user_frame(True, False, 2.0)
+    gate.force_sent("forced-2", 2.5, captured_at=2.0)
+    assert not gate.timed_out(2.5 + LATCH_CAP_S - 0.05)
+    assert gate.timed_out(2.5 + LATCH_CAP_S + 0.01)
+
+    # Stale output arriving while unacked timer is None also arms the cap.
+    gate2 = TurnGate()
+    barge(gate2, 1.0)
+    send_force(gate2, "f1", 1.1)
+    assert gate2.model_listen(1.2, "f1") is True
+    assert gate2.model_audio(1.3, "stale-early") is False  # before QUIET_S
+    assert not gate2.timed_out(1.3 + LATCH_CAP_S - 0.05)
+    assert gate2.timed_out(1.3 + LATCH_CAP_S + 0.01)
+
+
+def test_capture_time_causality_rejects_ack_if_voice_arrived_before_send():
+    gate = TurnGate()
+    barge(gate, 1.0)
+    gate.user_frame(True, False, 1.52)  # voice frame after chunk capture (1.50)
+    gate.force_sent("forced-1", 1.55, captured_at=1.50)
+    # Even though listen arrived after send_at (1.55), voice at 1.52 > captured_at 1.50.
+    assert gate.model_listen(1.60, "forced-1") is False
+    assert gate.chunk_force_listen() is True
+
+
+def test_consume_flush_backlog_is_one_shot_on_latch_transition():
+    gate = TurnGate()
+    assert gate.consume_flush_backlog() is False
+    assert barge(gate, 1.0) is True
+    assert gate.consume_flush_backlog() is True
+    assert gate.consume_flush_backlog() is False
+    assert barge(gate, 1.02) is False
+    assert gate.consume_flush_backlog() is False

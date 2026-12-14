@@ -9,7 +9,7 @@ from collections import deque
 class RotationPolicy:
     """Rotate over budget at a quiet boundary, or forcibly after a grace period."""
 
-    def __init__(self, time_budget_s: float, kv_budget: float, grace_s: float = 30.0) -> None:
+    def __init__(self, time_budget_s: float, kv_budget: float, grace_s: float = 15.0) -> None:
         self._time_budget_s = time_budget_s
         self._kv_budget = kv_budget
         self._grace_s = grace_s
@@ -38,24 +38,34 @@ class ConversationMemory:
     rollover.
     """
 
-    def __init__(self, max_chars: int = 800) -> None:
+    def __init__(self, max_chars: int = 360) -> None:
         self._max_chars = max_chars
-        self._fragments: deque[str] = deque()
+        self._turns: deque[str] = deque()
+        self._current: list[str] = []
         self._chars = 0
 
     def append_assistant(self, text: str) -> None:
-        clean = re.sub(r"\s+", " ", text).strip()
-        if not clean:
+        if text:
+            self._current.append(text)
+
+    def mark_turn_end(self) -> None:
+        turn = re.sub(r"\s+", " ", "".join(self._current)).strip()
+        self._current.clear()
+        if not turn:
             return
-        self._fragments.append(clean)
-        self._chars += len(clean)
-        while self._chars > self._max_chars and len(self._fragments) > 1:
-            self._chars -= len(self._fragments.popleft())
+        self._turns.append(turn)
+        self._chars += len(turn)
+        while self._chars > self._max_chars and len(self._turns) > 1:
+            self._chars -= len(self._turns.popleft())
 
     def prompt(self, base_prompt: str) -> str:
-        if not self._fragments:
+        parts = list(self._turns)
+        current = re.sub(r"\s+", " ", "".join(self._current)).strip()
+        if current:
+            parts.append(current)
+        if not parts:
             return base_prompt
-        tail = " ".join(self._fragments)[-self._max_chars :]
+        tail = " ".join(parts)[-self._max_chars :]
         return (
             f"{base_prompt}\n"
             "Transport continuity note: a realtime session was rotated. "

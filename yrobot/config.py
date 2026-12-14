@@ -1,9 +1,10 @@
 """Runtime configuration.
 
-All tunables live in one frozen dataclass built from ``YROBOT_*`` environment
-variables (a ``.env`` file is honoured), so no other module reads the
-environment. Defaults encode gateway behaviour verified against the official
-MiniCPM-o 4.5 realtime API (https://minicpmo45.modelbest.cn/docs/en/realtime-api/overview/).
+All tunables live in one frozen dataclass built from ``YROBOT_*`` and
+``MAP_API_KEY`` environment variables (a ``.env`` file is honoured), so no
+other module reads the environment. Defaults target the official ModelBest MAP
+MiniCPM-o-4.5-Realtime API
+(https://platform.modelbest.cn/console/models/MiniCPM-o-4.5-Realtime).
 """
 
 from __future__ import annotations
@@ -16,33 +17,39 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 # The duplex template was trained with this exact first line; keep persona and
 # proactive policy short so the model remains in its realtime distribution.
 TRAINED_SYSTEM_LINE = "You are a helpful assistant."
-DEFAULT_PERSONA = "你是 Reachy，一个友好的桌面机器人，用对方的语言简短口语化地回复。"
+DEFAULT_PERSONA = (
+    "你是 Reachy，一个友好有活力的桌面机器人，能自然点头、摇头和用身体表达情绪，"
+    "用对方的语言简短口语化地回复。"
+)
 PROACTIVE_POLICY = (
     "持续观察和倾听；只在出现明确、重要的新变化时主动简短提醒，不解说静态场景，"
     "不抢用户的话，非紧急主动发言保持克制。"
 )
 
-# Public Gateway documented at:
-# https://minicpmo45.modelbest.cn/docs/zh/realtime-api/overview/
-DEFAULT_REALTIME_URL = "wss://minicpmo45.modelbest.cn/v1/realtime?mode=video"
+# Official ModelBest MAP Realtime API:
+# https://platform.modelbest.cn/console/models/MiniCPM-o-4.5-Realtime
+DEFAULT_MAP_HOST = "api.modelbest.cn"
+MAP_HOSTS = frozenset({"api.modelbest.cn", "api.modelbest.ai"})
+RETIRED_DEMO_HOSTS = frozenset({"minicpmo45.modelbest.cn", "minicpmo45-test.modelbest.cn"})
+DEFAULT_MAP_MODEL = "MiniCPM-o-4.5-Realtime"
+DEFAULT_REALTIME_URL = (
+    f"wss://{DEFAULT_MAP_HOST}/v1/realtime?mode=video&model={DEFAULT_MAP_MODEL}"
+)
 
 
-def build_system_prompt(persona: str, proactive: bool) -> str:
+def build_system_prompt(persona: str) -> str:
     parts = [TRAINED_SYSTEM_LINE]
     if persona.strip():
         parts.append(persona.strip())
-    if proactive:
-        parts.append(PROACTIVE_POLICY)
     return "\n".join(parts)
 
 
-def normalize_url(raw: str, mode: str | None = None) -> str:
-    """Normalize a bare host, host:port or ws(s) URL to the realtime endpoint.
+def normalize_url(raw: str, mode: str | None = None, model: str | None = None) -> str:
+    """Normalize a bare host, host:port or ws(s) URL to the MAP realtime endpoint.
 
     An explicit mode in ``raw`` is preserved unless ``mode`` is supplied.
-    Video is the product default; camera frames are valid only in video mode
-    according to the public gateway contract. Audio remains an explicit
-    low-bandwidth fallback.
+    Video is the product default; audio remains an explicit low-bandwidth mode.
+    Retired demo hosts are rejected explicitly.
     """
     if "://" not in raw:
         raw = f"wss://{raw}"
@@ -51,14 +58,31 @@ def normalize_url(raw: str, mode: str | None = None) -> str:
         raise ValueError("YRobot realtime URL must use ws:// or wss://")
     if not parts.netloc:
         raise ValueError("YRobot realtime URL must include a host")
+    if parts.hostname in RETIRED_DEMO_HOSTS:
+        raise ValueError(
+            f"retired demo host {parts.hostname!r} no longer serves realtime inference; "
+            f"use {DEFAULT_REALTIME_URL} (or api.modelbest.ai) with MAP_API_KEY"
+        )
     path = parts.path if parts.path not in ("", "/") else "/v1/realtime"
     query = {k: v[0] for k, v in parse_qs(parts.query).items()}
     selected_mode = mode or query.get("mode", "video")
     if selected_mode not in {"audio", "video"}:
         raise ValueError("YRobot realtime mode must be 'audio' or 'video'")
     query["mode"] = selected_mode
+    selected_model = (
+        model.strip() if model is not None and model.strip() else query.get("model", "")
+    )
+    query["model"] = selected_model or DEFAULT_MAP_MODEL
     qs = "&".join(f"{k}={v}" for k, v in sorted(query.items()))
     return urlunsplit((parts.scheme, parts.netloc, path, qs, ""))
+
+
+def _opt_str(name: str, environ: Mapping[str, str]) -> str | None:
+    raw = environ.get(name)
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
 
 
 def _flag(name: str, default: bool, environ: Mapping[str, str]) -> bool:
@@ -77,7 +101,7 @@ class Settings:
 
     url: str = DEFAULT_REALTIME_URL
     tls_verify: bool = True
-    system_prompt: str = build_system_prompt(DEFAULT_PERSONA, proactive=False)
+    system_prompt: str = build_system_prompt(DEFAULT_PERSONA)
     length_penalty: float = 1.1
 
     # MiniCPM-o 4.5 advances its duplex timeline in fixed one-second audio
@@ -85,9 +109,6 @@ class Settings:
     # without applying force_listen because no inference logits were produced.
     chunk_ms: int = 1000
 
-    # Omni video is the product default. An explicit mode=audio URL disables
-    # frames unless SEND_VIDEO is explicitly (and incorrectly) forced on.
-    send_video: bool = True
     frame_period_active_s: float = 1.0
     frame_period_idle_s: float = 3.0
     scene_change_threshold: float = 0.04
@@ -113,12 +134,25 @@ class Settings:
     ref_audio_path: str | None = None
     tts_ref_audio_path: str | None = None
     proactive_enabled: bool = True
+    api_key: str | None = None
+    model: str | None = None
+    emotions_library: str | None = None
 
     def __post_init__(self) -> None:
         if self.chunk_ms != 1000:
             raise ValueError("YROBOT_CHUNK_MS must be 1000 for MiniCPM-o 4.5 duplex")
-        if self.send_video and self.realtime_mode != "video":
-            raise ValueError("YROBOT_SEND_VIDEO requires realtime mode=video")
+        if self.realtime_mode not in {"audio", "video"}:
+            raise ValueError("YRobot realtime mode must be 'audio' or 'video'")
+        if isinstance(self.vad_aggressiveness, bool) or self.vad_aggressiveness not in (0, 1, 2, 3):
+            raise ValueError("YROBOT_VAD_AGGRESSIVENESS must be 0, 1, 2, or 3")
+        if self.session_budget_s <= 0:
+            raise ValueError("YROBOT_SESSION_BUDGET_S must be positive")
+        if self.kv_budget_tokens <= 0:
+            raise ValueError("YROBOT_KV_BUDGET must be positive")
+        if self.reconnect_delay_s < 0:
+            raise ValueError("YROBOT_RECONNECT_DELAY_S must be non-negative")
+        if self.head_tracking_weight < 0:
+            raise ValueError("YROBOT_HEAD_TRACKING_WEIGHT must be non-negative")
         if not 0.0 <= self.barge_echo_similarity <= 1.0:
             raise ValueError("YROBOT_BARGE_ECHO_SIMILARITY must be between 0 and 1")
         if not -120.0 <= self.barge_unexplained_db <= 0.0:
@@ -138,13 +172,22 @@ class Settings:
 
     @property
     def realtime_mode(self) -> str:
-        """Public gateway mode selected in ``url``."""
+        """Realtime mode selected in ``url`` (``video`` or ``audio``)."""
         return parse_qs(urlsplit(self.url).query).get("mode", ["video"])[0]
+
+    @property
+    def send_video(self) -> bool:
+        """Whether camera frames should be transmitted (derived from ``realtime_mode``)."""
+        return self.realtime_mode == "video"
 
     @property
     def effective_system_prompt(self) -> str:
         """Prompt sent to the model after applying the proactive policy."""
-        if not self.proactive_enabled or PROACTIVE_POLICY in self.system_prompt:
+        if (
+            not self.proactive_enabled
+            or not self.send_video
+            or PROACTIVE_POLICY in self.system_prompt
+        ):
             return self.system_prompt
         return f"{self.system_prompt}\n{PROACTIVE_POLICY}"
 
@@ -153,33 +196,21 @@ class Settings:
         """Build settings from a supplied mapping or the process environment."""
         env = os.environ if environ is None else environ
         persona = env.get("YROBOT_PERSONA", DEFAULT_PERSONA).strip()
-        configured_url = env.get("YROBOT_REALTIME_URL")
-        raw_url = DEFAULT_REALTIME_URL if configured_url is None else configured_url
-        raw_query = parse_qs(urlsplit(raw_url if "://" in raw_url else f"wss://{raw_url}").query)
-        explicit_mode = raw_query.get("mode", [None])[0]
-        send_video = _flag("YROBOT_SEND_VIDEO", explicit_mode != "audio", env)
-        proactive = _flag("YROBOT_PROACTIVE", send_video, env)
-        requested_mode = env.get("YROBOT_REALTIME_MODE")
+        raw_url = env.get("YROBOT_REALTIME_URL") or DEFAULT_REALTIME_URL
+        requested_mode = _opt_str("YROBOT_REALTIME_MODE", env)
         if requested_mode is not None:
-            requested_mode = requested_mode.strip().lower()
-        else:
-            # Keep an explicit URL mode authoritative. For legacy deployments
-            # that only set SEND_VIDEO, select the protocol mode that can
-            # actually carry frames.
-            url_mode_is_explicit = configured_url is not None and "mode" in raw_query
-            requested_mode = None if url_mode_is_explicit else ("video" if send_video else "audio")
-        url = normalize_url(raw_url, requested_mode)
+            requested_mode = requested_mode.lower()
+        model = _opt_str("YROBOT_MODEL", env)
+        url = normalize_url(raw_url, requested_mode, model=model)
         actual_mode = parse_qs(urlsplit(url).query).get("mode", ["video"])[0]
-        if send_video and actual_mode != "video":
-            raise ValueError("YROBOT_SEND_VIDEO requires realtime mode=video")
+        proactive = (actual_mode == "video") and _flag("YROBOT_PROACTIVE", True, env)
         default_session_budget = 280.0 if actual_mode == "video" else 550.0
         return cls(
             url=url,
             tls_verify=_flag("YROBOT_TLS_VERIFY", True, env),
-            system_prompt=build_system_prompt(persona, proactive=False),
+            system_prompt=build_system_prompt(persona),
             length_penalty=_num("YROBOT_LENGTH_PENALTY", 1.1, env),
             chunk_ms=int(_num("YROBOT_CHUNK_MS", 1000, env)),
-            send_video=send_video,
             frame_period_active_s=_num("YROBOT_FRAME_CAPTURE_PERIOD_S", 1.0, env),
             frame_period_idle_s=_num("YROBOT_FRAME_IDLE_HEARTBEAT_S", 3.0, env),
             scene_change_threshold=_num("YROBOT_SCENE_CHANGE_THRESHOLD", 0.04, env),
@@ -194,7 +225,10 @@ class Settings:
             barge_fast_echo_similarity=_num("YROBOT_BARGE_FAST_ECHO_SIMILARITY", 0.45, env),
             barge_fast_unexplained_db=_num("YROBOT_BARGE_FAST_UNEXPLAINED_DB", -36.0, env),
             head_tracking_weight=_num("YROBOT_HEAD_TRACKING_WEIGHT", 0.4, env),
-            ref_audio_path=env.get("YROBOT_REF_AUDIO_PATH") or None,
-            tts_ref_audio_path=env.get("YROBOT_TTS_REF_AUDIO_PATH") or None,
+            ref_audio_path=_opt_str("YROBOT_REF_AUDIO_PATH", env),
+            tts_ref_audio_path=_opt_str("YROBOT_TTS_REF_AUDIO_PATH", env),
             proactive_enabled=proactive,
+            api_key=_opt_str("MAP_API_KEY", env),
+            model=model,
+            emotions_library=_opt_str("YROBOT_EMOTIONS_LIBRARY", env),
         )

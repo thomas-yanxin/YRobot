@@ -10,6 +10,13 @@ def test_rotation_waits_for_quiet_boundary():
     assert policy.should_rotate(elapsed_s=311, kv_tokens=100, quiet=False)
 
 
+def test_rotation_default_grace_is_15_seconds():
+    policy = RotationPolicy(time_budget_s=280, kv_budget=7200)
+    assert not policy.should_rotate(elapsed_s=281, kv_tokens=100, quiet=False)
+    assert not policy.should_rotate(elapsed_s=295.9, kv_tokens=100, quiet=False)
+    assert policy.should_rotate(elapsed_s=296.0, kv_tokens=100, quiet=False)
+
+
 def test_rotation_uses_kv_budget():
     policy = RotationPolicy(time_budget_s=280, kv_budget=7200)
     assert not policy.should_rotate(elapsed_s=100, kv_tokens=7201, quiet=False)
@@ -43,3 +50,36 @@ def test_conversation_memory_is_bounded_and_transport_transparent():
 
 def test_empty_memory_does_not_change_prompt():
     assert ConversationMemory().prompt("base") == "base"
+
+
+def test_conversation_memory_preserves_streaming_tokens_and_separates_turns():
+    memory = ConversationMemory()
+    assert memory._max_chars == 360
+
+    memory.append_assistant("Hel")
+    memory.append_assistant("lo ")
+    memory.append_assistant("world!")
+    memory.mark_turn_end()
+
+    memory.append_assistant("   \n ")
+    memory.mark_turn_end()
+
+    memory.append_assistant("你好")
+    memory.append_assistant("，Reachy")
+
+    prompt = memory.prompt("base")
+    assert prompt.endswith("Your recent spoken output was: Hello world! 你好，Reachy")
+
+
+def test_conversation_memory_evicts_oldest_turns_over_max_chars():
+    memory = ConversationMemory(max_chars=20)
+    memory.append_assistant("first turn text")
+    memory.mark_turn_end()
+    memory.append_assistant("second turn text")
+    memory.mark_turn_end()
+
+    prompt = memory.prompt("base")
+    tail = prompt.rsplit(": ", 1)[-1]
+    assert len(tail) <= 20
+    assert "first" not in tail
+    assert "second turn text" in tail

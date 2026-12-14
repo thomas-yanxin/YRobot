@@ -160,4 +160,4 @@ class BargeDetector:
         zcr = float(np.mean(signs[1:] != signs[:-1])) if len(candidate) > 1 else 0.0
         # Reject impulsive knocks and DC-like motor pushes. WebRTC VAD remains
         # the primary speech test; these cheap features only unlock fast clear.
-        return crest <= 7.0 and 0.005 <= zcr <= 0.35
+        return crest <= 8.5 and 0.005 <= zcr <= 0.35

@@ -10,15 +10,15 @@ readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
-    "numpy>=2.2.5,<2.3",
+    "numpy>=2.2.5,<3",
     "python-dotenv>=1,<2",
-    "reachy-mini>=1.9,<2",
+    "reachy-mini>=1.15,<2",
     "webrtcvad-wheels>=2.0.14,<3",
     "websockets>=13,<16",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.9"]
+dev = ["httpx>=0.27", "pytest>=8", "ruff>=0.9"]
 
 [project.entry-points."reachy_mini_apps"]
 yrobot = "yrobot.main:Yrobot"

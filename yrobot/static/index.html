@@ -27,15 +27,19 @@
       <form id="settings-form" class="hidden">
         <section class="panel">
           <div class="panel-heading">
-            <div><p class="step">01 / CONNECTION</p><h2>实时服务</h2></div>
-            <span class="pill">WebSocket</span>
+            <div><p class="step">01 / CONNECTION</p><h2>MiniCPM-o 4.5 Realtime API</h2></div>
+            <span class="pill">MAP WebSocket</span>
           </div>
-          <label for="gateway-url">MiniCPM-o Gateway</label>
+          <label for="gateway-url">Realtime 端点</label>
           <input id="gateway-url" name="gateway_url" type="text" spellcheck="false" required />
-          <p class="hint">可填写主机名或完整的 ws:// / wss:// 地址；音频/视频模式会自动写入 URL。</p>
+          <p class="hint">官方 MAP 端点默认使用 api.modelbest.cn（海外用 api.modelbest.ai），模型与音视频模式会自动写入 URL。</p>
+
+          <label for="api-key">MAP API Key</label>
+          <input id="api-key" name="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 MAP_API_KEY" />
+          <p class="hint">从 ModelBest 控制台获取（platform.modelbest.cn/console/models/MiniCPM-o-4.5-Realtime）；本机按 0600 权限保存，不回显原文。</p>
 
           <div class="toggle-row">
-            <div><b>验证 TLS 证书</b><small>公网 Gateway 建议始终开启</small></div>
+            <div><b>验证 TLS 证书</b><small>公网 MAP API 建议始终开启</small></div>
             <label class="switch"><input id="tls-verify" type="checkbox" /><span></span></label>
           </div>
         </section>

@@ -80,8 +80,6 @@ def test_voice_detector_needs_streak_and_energy():
     assert det.process(loud, 0.02) is False  # streak 1
     assert det.process(loud, 0.04) is False  # streak 2
     assert det.process(loud, 0.06) is True  # confirmed at 3
-    assert det.active(0.30) is True
-    assert det.active(0.40) is False
 
 
 def test_voice_detector_adapts_noise_floor():
@@ -144,6 +142,89 @@ def test_playback_echo_matcher_leaves_unrelated_near_end_energy():
 
     assert match.similarity < 0.5
     assert match.unexplained_db > -42.0
+
+
+def test_playback_echo_matcher_handles_fractional_delay_and_phase_inversion():
+    matcher = PlaybackEchoMatcher()
+    playout = _speech_like_pcm(32_000, seed=1)
+    matcher.record(8.0, playout)
+
+    # +4 samples fractional offset at 16 kHz, low-pass filtered, and phase-inverted.
+    source = playout[24_004:27_204]
+    filtered = -np.convolve(source, [0.2, 0.6, 0.2], mode="same")
+    mic = (filtered * 0.12).astype(np.float32)
+    match = matcher.match(mic, now=10.0)
+
+    assert match.similarity > 0.75
+    assert match.unexplained_db < -42.0
+    assert 250.0 < match.lag_ms < 750.0
+
+
+def test_playback_echo_matcher_preserves_double_talk():
+    matcher = PlaybackEchoMatcher()
+    playout = _speech_like_pcm(32_000, seed=1)
+    matcher.record(8.0, playout)
+
+    echo = np.convolve(playout[24_000:27_200], [0.2, 0.6, 0.2], mode="same") * 0.12
+    user = _speech_like_pcm(3_200, seed=3) * 0.25
+    match = matcher.match((echo + user).astype(np.float32), now=10.0)
+
+    assert match.similarity < 0.45
+    assert match.unexplained_db > -42.0
+
+
+def test_playback_echo_matcher_silent_or_empty_reference():
+    matcher = PlaybackEchoMatcher()
+    user = _speech_like_pcm(3_200, seed=3) * 0.25
+    mic_rms = float(np.sqrt(np.mean(np.square(user, dtype=np.float64))))
+    expected_db = 20.0 * np.log10(mic_rms + 1e-9)
+
+    empty_match = matcher.match(user, now=10.0)
+    assert empty_match.similarity == 0.0
+    assert empty_match.lag_ms == 0.0
+    assert abs(empty_match.unexplained_db - expected_db) < 1e-6
+
+    matcher.record(8.0, np.zeros(32_000, np.float32))
+    silent_match = matcher.match(user, now=10.0)
+    assert silent_match.similarity == 0.0
+    assert silent_match.lag_ms == 0.0
+    assert abs(silent_match.unexplained_db - expected_db) < 1e-6
+
+
+def _harmonic_voice(samples: int, f0: float, syll_hz: float, seed: int) -> np.ndarray:
+    t = np.arange(samples) / 16_000
+    rng = np.random.default_rng(seed)
+    carrier = (
+        0.6 * np.sin(2 * np.pi * f0 * t)
+        + 0.3 * np.sin(2 * np.pi * 2.3 * f0 * t)
+        + 0.1 * rng.normal(0.0, 0.2, samples)
+    )
+    envelope = 0.5 + 0.5 * np.sin(2 * np.pi * syll_hz * t + rng.uniform(0.0, 2 * np.pi))
+    return (carrier * envelope * 0.1).astype(np.float32)
+
+
+def test_playback_echo_matcher_rejects_false_match_on_unrelated_harmonic_voice():
+    matcher = PlaybackEchoMatcher()
+    playout = _harmonic_voice(32_000, f0=180.0, syll_hz=3.5, seed=1)
+    matcher.record(8.0, playout)
+
+    unrelated_user = _harmonic_voice(2_240, f0=130.0, syll_hz=4.5, seed=2)
+    user_match = matcher.match(unrelated_user, now=10.5)
+    assert user_match.similarity < 0.2
+    assert user_match.unexplained_db > -36.0
+
+    # Nonlinear clipped + fractional-lag echo and reverberant echo still match strongly.
+    clipped_echo = np.tanh(playout[24_002:27_202] * 15.0).astype(np.float32) * 0.05
+    clipped_match = matcher.match(clipped_echo, now=10.0)
+    assert clipped_match.similarity > 0.85
+    assert clipped_match.unexplained_db < -42.0
+
+    reverb_echo = np.convolve(
+        playout[24_003:27_203], [-0.3, 0.2, 0.7, -0.4, 0.2], mode="same"
+    ).astype(np.float32) * 0.15
+    reverb_match = matcher.match(reverb_echo, now=10.0)
+    assert reverb_match.similarity > 0.85
+    assert reverb_match.unexplained_db < -42.0
 
 
 def test_uplink_gain_boosts_quiet_speech_not_noise():
@@ -238,3 +319,75 @@ def test_speaker_reports_hard_interrupt_clear_completion():
     finally:
         speaker.close()
         speaker.join(timeout=2)
+
+
+def test_speaker_short_reply_utterance_end_race_immunity():
+    media = FakeMedia()
+    speaker = Speaker(media)
+    speaker.start()
+    try:
+        for i in range(5):
+            before = len(media.pushed)
+            ep = speaker.epoch
+            speaker.play(ep, np.ones(2400, np.float32) * 0.2)
+            speaker.utterance_end(ep)
+            deadline = time.monotonic() + 1.0
+            while len(media.pushed) == before and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert len(media.pushed) > before
+            # Stale utterance_end for old epoch after interrupt must be ignored.
+            if i == 2:
+                old = speaker.epoch
+                speaker.interrupt()
+                assert speaker.wait_flushed(old + 1, timeout=1.0)
+                speaker.utterance_end(old)
+    finally:
+        speaker.close()
+        speaker.join(timeout=2)
+
+
+def test_speaker_fast_interrupt_wakeup_latency():
+    media = FakeMedia()
+    speaker = Speaker(media)
+    speaker.start()
+    try:
+        time.sleep(0.08)  # ensure worker thread is parked inside _q.get(timeout=0.05)
+        t0 = time.monotonic()
+        epoch = speaker.interrupt()
+        assert speaker.wait_flushed(epoch, timeout=1.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.02
+    finally:
+        speaker.close()
+        speaker.join(timeout=2)
+
+
+def test_speaker_echo_active_tail_and_speech_envelope():
+    media = FakeMedia()
+    speaker = Speaker(media)
+    assert not hasattr(speaker, "sounding")
+    assert speaker.echo_active(10.0) is False
+    assert speaker.speech_envelope(10.0) == 0.0
+
+    # Push a 200 ms voiced block directly to test timing/envelope deterministically.
+    t = np.arange(3_200) / 16_000
+    tone = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    speaker._push(tone)
+    pushed_until = speaker._pushed_until
+    now = pushed_until - 0.1
+    assert speaker.playing(now) is True
+    assert speaker.echo_active(now) is True
+    env = speaker.speech_envelope(now)
+    assert 0.0 < env <= 1.0
+
+    # After playout finishes, playing() is False while echo_active() stays True
+    # for ECHO_TAIL_S.
+    tail_t = pushed_until + 0.05
+    assert speaker.playing(tail_t) is False
+    assert speaker.speech_envelope(tail_t) == 0.0
+    assert speaker.echo_active(tail_t) is True
+    assert speaker.echo_active(pushed_until + Speaker.ECHO_TAIL_S + 0.01) is False
+
+    # Interrupt immediately clears speech_envelope.
+    speaker.interrupt()
+    assert speaker.speech_envelope(now) == 0.0

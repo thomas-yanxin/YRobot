@@ -105,8 +105,6 @@ class VoiceDetector:
 
     ``voiced``  — instantaneous, streak-confirmed; drives barge-in and the
                   turn gate (no hangover, so silence is detected promptly).
-    ``active``  — voiced within the last 300 ms; gates DoA sampling and the
-                  camera frame cadence.
     ``last_db`` — level of the most recent frame, used in interruption logs.
     """
 
@@ -119,7 +117,6 @@ class VoiceDetector:
         self._vad = vad if vad is not None else webrtcvad.Vad(aggressiveness)
         self._floor = 0.002
         self._streak = 0
-        self._last_voiced_at = -1e9
         self.last_db = SILENT_DB
 
     @property
@@ -155,13 +152,7 @@ class VoiceDetector:
             self._streak += 1
         else:
             self._streak = 0
-        voiced = self._streak >= self.CONFIRM_FRAMES
-        if voiced:
-            self._last_voiced_at = now
-        return voiced
-
-    def active(self, now: float) -> bool:
-        return now - self._last_voiced_at < self.HANGOVER_S
+        return self._streak >= self.CONFIRM_FRAMES
 
 
 @dataclass(frozen=True)
@@ -176,21 +167,17 @@ class EchoMatch:
 class PlaybackEchoMatcher:
     """Match a voiced microphone window against exact recent speaker PCM.
 
-    XVF3800 AEC removes most far-end energy, but the remaining waveform still
-    follows the exact audio sent to the speaker. A normalized correlation is
-    searched over the whole capture/pipeline latency range instead of assuming
-    one fixed delay. The best linear match also estimates how much microphone
-    energy remains unexplained; genuine double-talk retains near-end energy
-    even when some far-end correlation is present.
-
-    Matching is decimated to 2 kHz after box filtering. This retains enough
-    speech structure for echo identification while keeping the 20 ms capture
-    loop bounded on the Reachy Mini CM4.
+    XVF3800 AEC removes most far-end energy, while residual echo preserves
+    the 200–1000 Hz formant/pitch waveform structure of recent speaker output.
+    Decimating 4x to 4 kHz (0.25 ms spacing) avoids 2 kHz fractional-delay phase
+    collapse, and subtracting a 16-tap (~4 ms) moving average removes DC/motor
+    rumble and slow syllable ramps so unrelated voices cannot false-match.
+    Reporting ``similarity = r**2`` gives the exact explained-energy fraction.
     """
 
     SAMPLE_RATE = 16_000
     HISTORY_S = 2.0
-    DECIMATION = 8
+    DECIMATION = 4  # 4 kHz (0.25 ms spacing)
     MIN_REFERENCE_RMS = 1e-4
 
     def __init__(self) -> None:
@@ -218,10 +205,24 @@ class PlaybackEchoMatcher:
         if len(mic) < FRAME_SAMPLES:
             return EchoMatch()
 
-        origin = now - self.HISTORY_S
-        reference = np.zeros(round(self.HISTORY_S * self.SAMPLE_RATE), np.float32)
+        mic_rms = float(np.sqrt(np.mean(np.square(mic, dtype=np.float64))))
+        no_match = (
+            EchoMatch()
+            if mic_rms <= 1e-9
+            else EchoMatch(
+                similarity=0.0,
+                unexplained_db=20.0 * math.log10(mic_rms + 1e-9),
+                lag_ms=0.0,
+            )
+        )
+
         with self._lock:
             blocks = tuple(self._blocks)
+        if not blocks:
+            return no_match
+
+        origin = now - self.HISTORY_S
+        reference = np.zeros(round(self.HISTORY_S * self.SAMPLE_RATE), np.float32)
         for start, block in blocks:
             dst_start = round((start - origin) * self.SAMPLE_RATE)
             src_start = max(0, -dst_start)
@@ -232,19 +233,22 @@ class PlaybackEchoMatcher:
 
         ref = self._prepare(reference)
         probe = self._prepare(mic)
-        if len(probe) == 0 or len(ref) < len(probe):
-            return EchoMatch()
+        k = len(probe)
+        if k == 0 or len(ref) < k:
+            return no_match
+
         probe_energy = float(np.dot(probe, probe))
         if probe_energy <= 1e-12:
-            return EchoMatch()
+            return no_match
 
-        # np.correlate is implemented in C; after 8x decimation this is a
-        # small bounded search (~1M multiply-adds for a 200 ms candidate).
         correlation = np.correlate(ref, probe, mode="valid")
         squared = np.square(ref, dtype=np.float64)
         cumulative = np.concatenate(([0.0], np.cumsum(squared)))
-        window_energy = cumulative[len(probe) :] - cumulative[: -len(probe)]
-        minimum_energy = (self.MIN_REFERENCE_RMS**2) * len(probe)
+        window_energy = cumulative[k:] - cumulative[:-k]
+        minimum_energy = (self.MIN_REFERENCE_RMS**2) * k
+        if not np.any(window_energy >= minimum_energy):
+            return no_match
+
         denominator = np.sqrt(np.maximum(window_energy, minimum_energy) * probe_energy)
         scores = np.divide(
             np.abs(correlation),
@@ -253,12 +257,14 @@ class PlaybackEchoMatcher:
             where=window_energy >= minimum_energy,
         )
         best_index = int(np.argmax(scores))
-        similarity = min(1.0, float(scores[best_index]))
+        r = min(1.0, float(scores[best_index]))
+        similarity = r * r
+        if similarity <= 0.0:
+            return no_match
 
-        mic_rms = float(np.sqrt(np.mean(np.square(mic, dtype=np.float64))))
-        unexplained_rms = mic_rms * math.sqrt(max(0.0, 1.0 - similarity * similarity))
+        unexplained_rms = mic_rms * math.sqrt(max(0.0, 1.0 - similarity))
         unexplained_db = 20.0 * math.log10(unexplained_rms + 1e-9)
-        matched_end = origin + ((best_index + len(probe)) * self.DECIMATION / self.SAMPLE_RATE)
+        matched_end = origin + ((best_index + k + 1) * self.DECIMATION / self.SAMPLE_RATE)
         return EchoMatch(
             similarity=similarity,
             unexplained_db=unexplained_db,
@@ -267,14 +273,18 @@ class PlaybackEchoMatcher:
 
     @classmethod
     def _prepare(cls, pcm: np.ndarray) -> np.ndarray:
-        """Low-pass, decimate and high-pass one correlation vector."""
+        """Decimate to 4 kHz and bandpass to 200–1000 Hz speech structure."""
         usable = len(pcm) // cls.DECIMATION * cls.DECIMATION
-        if usable == 0:
-            return np.empty(0, np.float32)
-        downsampled = pcm[:usable].reshape(-1, cls.DECIMATION).mean(axis=1)
-        prepared = np.diff(downsampled, prepend=downsampled[0])
-        prepared -= float(np.mean(prepared))
-        return prepared.astype(np.float32, copy=False)
+        if usable < cls.DECIMATION * 2:
+            return np.empty(0, dtype=np.float64)
+        decimated = pcm[:usable].reshape(-1, cls.DECIMATION).mean(axis=1).astype(np.float64)
+        smoothed = (decimated[:-1] + decimated[1:]) * 0.5
+        padded = np.pad(smoothed, (15, 0))
+        cs = np.concatenate(([0.0], np.cumsum(padded)))
+        low = (cs[16:] - cs[:-16]) / 16.0
+        bandpass = smoothed - low
+        bandpass -= float(np.mean(bandpass))
+        return bandpass
 
 
 class UplinkGain:
@@ -376,11 +386,12 @@ class Speaker(threading.Thread):
 
     PREROLL_MIN, PREROLL_MAX = 0.25, 0.8
     BACKLOG_CAP_S = 1.2
+    ECHO_TAIL_S = 0.25
 
     def __init__(self, media) -> None:
         super().__init__(name="yrobot-speaker", daemon=True)
         self._media = media
-        self._q: queue.Queue[tuple[int, np.ndarray]] = queue.Queue()
+        self._q: queue.Queue[tuple] = queue.Queue()
         self._epoch = 0
         self._flush_to = 0
         self._resampler = StreamResampler()
@@ -398,6 +409,8 @@ class Speaker(threading.Thread):
         self._flush_condition = threading.Condition()
         self._halt = threading.Event()
         self._echo_matcher = PlaybackEchoMatcher()
+        self._envelope_lock = threading.Lock()
+        self._energy_blocks: deque[tuple[float, float, float]] = deque(maxlen=128)
 
     # -- called from other threads ----------------------------------------
 
@@ -409,7 +422,7 @@ class Speaker(threading.Thread):
     def play(self, epoch: int, pcm_24k: np.ndarray) -> None:
         with self._command_lock:
             if epoch == self._epoch:
-                self._q.put((epoch, pcm_24k))
+                self._q.put(("audio", epoch, pcm_24k))
 
     def interrupt(self) -> int:
         """Committed barge-in: advance the epoch and flush everything."""
@@ -417,9 +430,13 @@ class Speaker(threading.Thread):
             self._epoch += 1
             self._flush_to = self._epoch
             epoch = self._epoch
-            self._flush_requested_at = time.monotonic()
+            requested_at = time.monotonic()
+            self._flush_requested_at = requested_at
             self._flush_event.set()
-            return epoch
+            self._q.put(("flush", epoch, requested_at))
+        with self._envelope_lock:
+            self._energy_blocks.clear()
+        return epoch
 
     def wait_flushed(self, epoch: int, timeout: float | None = None) -> bool:
         """Wait until the playback thread has cleared through ``epoch``."""
@@ -432,25 +449,48 @@ class Speaker(threading.Thread):
                 self._flush_condition.wait(remaining)
             return True
 
-    def utterance_end(self) -> None:
+    def utterance_end(self, epoch: int | None = None) -> None:
         """Mark the turn boundary (a ``listen`` delta) — flush any short
         reply still waiting for preroll and adapt the preroll for next turn."""
-        self._end_requested = True
+        with self._command_lock:
+            target = self._epoch if epoch is None else epoch
+            if target == self._epoch:
+                self._q.put(("end", target))
 
     def audible(self, now: float | None = None) -> bool:
         """A turn is live somewhere between queue and device."""
         now = time.monotonic() if now is None else now
         return self._pushed_until - now > 0.02 or self._buffered_s > 0 or not self._q.empty()
 
-    def sounding(self, now: float | None = None) -> bool:
-        """Whether audio is physically scheduled on the SDK player."""
+    def echo_active(self, now: float | None = None) -> bool:
+        """Whether audio or its acoustic room tail is active on the speaker."""
         now = time.monotonic() if now is None else now
-        return self._pushed_until - now > 0.02
+        return self._pushed_until > 0.0 and self._pushed_until + self.ECHO_TAIL_S - now > 0.0
 
     def playing(self, now: float | None = None) -> bool:
         """Whether audio is physically scheduled on the SDK player."""
         now = time.monotonic() if now is None else now
         return self._pushed_until - now > 0.02
+
+    def speech_envelope(self, now: float | None = None) -> float:
+        """Return smoothed 0.0..1.0 scheduled playout speech energy at ``now``."""
+        now = time.monotonic() if now is None else now
+        if not self.playing(now):
+            return 0.0
+        with self._envelope_lock:
+            if not self._energy_blocks:
+                return 0.0
+            window_start = now - 0.08
+            window_end = now + 0.02
+            rms_values = [
+                rms
+                for start, end, rms in self._energy_blocks
+                if end > window_start and start <= window_end
+            ]
+        if not rms_values:
+            return 0.0
+        avg_rms = sum(rms_values) / len(rms_values)
+        return min(1.0, max(0.0, avg_rms / 0.25))
 
     def echo_match(self, mic_16k: np.ndarray, now: float) -> EchoMatch:
         """Compare a microphone candidate with recent scheduled playout."""
@@ -459,46 +499,69 @@ class Speaker(threading.Thread):
     def close(self) -> None:
         self._halt.set()
         self._flush_event.set()
+        self._q.put(("close",))
 
     # -- playback thread ----------------------------------------------------
 
     def run(self) -> None:
-        flushed_at = 0
         while not self._halt.is_set():
             if self._flush_event.is_set():
-                with self._command_lock:
-                    flushed_at = self._flush_to
-                    requested_at = self._flush_requested_at
-                    self._flush_event.clear()
-                self._reset_turn()
-                self._clear_device()
-                if requested_at:
-                    logger.info(
-                        "playback epoch %d cleared locally in %.0f ms",
-                        flushed_at,
-                        (time.monotonic() - requested_at) * 1000,
-                    )
-                with self._flush_condition:
-                    self._flushed_epoch = max(self._flushed_epoch, flushed_at)
-                    self._flush_condition.notify_all()
+                self._handle_flush()
                 continue
             try:
-                epoch, pcm = self._q.get(timeout=0.05)
-                if epoch == self._epoch:
-                    self._pending.append(pcm)
-                    self._buffered_s += len(pcm) / 24_000
+                event = self._q.get(timeout=0.05)
             except queue.Empty:
                 if not self._streaming and not self._pending:
                     # A boundary for a fully-discarded turn must not bypass
                     # the preroll of the next real turn.
                     self._end_requested = False
+            else:
+                kind = event[0]
+                if kind == "close":
+                    break
+                if kind == "flush":
+                    _, flush_epoch, req_at = event
+                    if flush_epoch > self._flushed_epoch or self._flush_event.is_set():
+                        self._handle_flush(req_at)
+                    continue
+                if kind == "audio":
+                    _, epoch, pcm = event
+                    if epoch == self.epoch:
+                        self._pending.append(pcm)
+                        self._buffered_s += len(pcm) / 24_000
+                elif kind == "end":
+                    _, epoch = event
+                    if epoch == self.epoch and (self._streaming or self._pending):
+                        self._end_requested = True
 
+            if self._flush_event.is_set():
+                self._handle_flush()
+                continue
             if not self._streaming and self._pending:
                 if self._buffered_s >= self._preroll or self._end_requested:
                     self._streaming = True
             if self._streaming:
                 self._stream_pending()
+                if self._flush_event.is_set():
+                    continue
                 self._check_turn_end()
+
+    def _handle_flush(self, requested_at: float | None = None) -> None:
+        with self._command_lock:
+            flushed_at = self._flush_to
+            req_at = self._flush_requested_at if requested_at is None else requested_at
+            self._flush_event.clear()
+        self._reset_turn(drain_queue=True, flushed_epoch=flushed_at)
+        self._clear_device()
+        if req_at:
+            logger.info(
+                "playback epoch %d cleared locally in %.0f ms",
+                flushed_at,
+                (time.monotonic() - req_at) * 1000,
+            )
+        with self._flush_condition:
+            self._flushed_epoch = max(self._flushed_epoch, flushed_at)
+            self._flush_condition.notify_all()
 
     def _stream_pending(self) -> None:
         while self._pending and not self._flush_event.is_set() and not self._halt.is_set():
@@ -514,8 +577,12 @@ class Speaker(threading.Thread):
         now = time.monotonic()
         self._media.push_audio_sample(out)
         start = max(self._pushed_until, now)
+        end = start + len(out) / 16_000
         self._echo_matcher.record(start, out)
-        self._pushed_until = start + len(out) / 16_000
+        rms = float(np.sqrt(np.mean(np.square(out, dtype=np.float64)))) if len(out) else 0.0
+        with self._envelope_lock:
+            self._energy_blocks.append((start, end, rms))
+        self._pushed_until = end
 
     def _check_turn_end(self) -> None:
         if self._pending:
@@ -542,12 +609,24 @@ class Speaker(threading.Thread):
         except Exception as exc:  # noqa: BLE001
             logger.warning("clear_player failed: %s", exc)
 
-    def _reset_turn(self, drain_queue: bool = True) -> None:
-        while drain_queue:
-            try:
-                self._q.get_nowait()
-            except queue.Empty:
-                break
+    def _reset_turn(self, drain_queue: bool = True, flushed_epoch: int | None = None) -> None:
+        if drain_queue:
+            keep: list[tuple] = []
+            while True:
+                try:
+                    event = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                kind = event[0]
+                if kind == "close":
+                    keep.append(event)
+                elif kind == "flush":
+                    if flushed_epoch is not None and event[1] > flushed_epoch:
+                        keep.append(event)
+                elif flushed_epoch is not None and event[1] >= flushed_epoch:
+                    keep.append(event)
+            for event in keep:
+                self._q.put(event)
         self._pending.clear()
         self._buffered_s = 0.0
         self._pushed_until = 0.0
@@ -555,3 +634,5 @@ class Speaker(threading.Thread):
         self._end_requested = False
         self._turn_underrun = False
         self._resampler.reset()
+        with self._envelope_lock:
+            self._energy_blocks.clear()

@@ -3,6 +3,7 @@ const loading = document.getElementById("loading");
 const restartBanner = document.getElementById("restart-banner");
 const overrideWarning = document.getElementById("override-warning");
 const gatewayUrl = document.getElementById("gateway-url");
+const apiKey = document.getElementById("api-key");
 const tlsVerify = document.getElementById("tls-verify");
 const videoEnabled = document.getElementById("video-enabled");
 const proactiveEnabled = document.getElementById("proactive-enabled");
@@ -24,6 +25,8 @@ function syncVideoControls() {
 
 function showSettings(settings) {
   gatewayUrl.value = settings.gateway_url;
+  apiKey.value = "";
+  apiKey.placeholder = settings.api_key_configured ? "已配置（留空保持不变）" : "粘贴 MAP_API_KEY";
   tlsVerify.checked = settings.tls_verify;
   videoEnabled.checked = settings.video_enabled;
   proactiveEnabled.checked = settings.proactive_enabled;
@@ -71,6 +74,7 @@ form.addEventListener("submit", async (event) => {
 
   const document = {
     gateway_url: gatewayUrl.value.trim(),
+    api_key: apiKey.value.trim(),
     tls_verify: tlsVerify.checked,
     video_enabled: videoEnabled.checked,
     proactive_enabled: proactiveEnabled.checked,

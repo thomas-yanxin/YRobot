@@ -25,8 +25,11 @@ class TurnGate:
     def __init__(self) -> None:
         self._latched = False
         self._latched_at = 0.0
+        self._unacked_since: float | None = None
+        self._backlog_flush_pending = False
         self._force_active = False
         self._last_force_at = -1e9
+        self._last_force_captured_at = -1e9
         self._last_forced_input_id = ""
         self._last_voice_at = -1e9
         self._last_listen_at = -1e9
@@ -36,10 +39,6 @@ class TurnGate:
     def latched(self) -> bool:
         return self._latched
 
-    @property
-    def force_pending(self) -> bool:
-        return self._latched and self._force_active
-
     def user_frame(self, voiced: bool, robot_audible: bool, now: float) -> bool:
         """Register one VAD frame; return True when an interruption starts."""
         if not voiced:
@@ -48,6 +47,8 @@ class TurnGate:
         if robot_audible and not self._latched:
             self._latched = True
             self._latched_at = now
+            self._unacked_since = now
+            self._backlog_flush_pending = True
             self._force_active = True
             self._listen_after_force = False
             self._last_listen_at = -1e9
@@ -88,15 +89,22 @@ class TurnGate:
             not input_matches
             or self._last_force_at < self._latched_at
             or now < self._last_force_at
-            or self._last_voice_at > self._last_force_at
+            or self._last_voice_at > self._last_force_captured_at
         ):
             return False
         self._last_listen_at = now
         self._listen_after_force = True
         self._force_active = False
+        self._unacked_since = None
         return True
 
-    def chunk_force_listen(self, now: float | None = None) -> bool:
+    def consume_flush_backlog(self) -> bool:
+        """Return whether a one-shot uplink backlog flush is pending, and clear it."""
+        pending = self._backlog_flush_pending
+        self._backlog_flush_pending = False
+        return pending
+
+    def chunk_force_listen(self) -> bool:
         """Whether this complete inference unit must carry force_listen.
 
         Reading this flag does not consume it. The sender records transmission
@@ -105,17 +113,29 @@ class TurnGate:
         """
         return self._latched and self._force_active
 
-    def force_sent(self, input_id: str, now: float) -> None:
+    def force_sent(
+        self,
+        input_id: str,
+        now: float,
+        captured_at: float | None = None,
+    ) -> None:
         """Record a forced unit at the point the network sender transmits it."""
         if not self._latched or not self._force_active:
             return
         self._last_force_at = now
+        self._last_force_captured_at = now if captured_at is None else captured_at
         self._last_forced_input_id = input_id
         self._listen_after_force = False
+        if self._unacked_since is None:
+            self._unacked_since = now
 
     def timed_out(self, now: float) -> bool:
         """An uncertain old turn must trigger reconnect, never auto-release."""
-        return self._latched and now - self._latched_at >= LATCH_CAP_S
+        return (
+            self._latched
+            and self._unacked_since is not None
+            and (now - self._unacked_since) >= LATCH_CAP_S
+        )
 
     def _model_output(self, now: float) -> bool:
         if not self._latched:
@@ -133,6 +153,8 @@ class TurnGate:
         # sticky on every later complete input, exactly like the official UI.
         self._force_active = True
         self._listen_after_force = False
+        if self._unacked_since is None:
+            self._unacked_since = now
         return False
 
     def _unlatch(self) -> None:
@@ -140,3 +162,5 @@ class TurnGate:
         self._force_active = False
         self._listen_after_force = False
         self._last_forced_input_id = ""
+        self._unacked_since = None
+        self._backlog_flush_pending = False

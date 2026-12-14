@@ -29,8 +29,9 @@ from yrobot.app_config import AppConfig, register_settings_routes
 from yrobot.audio import Microphone, Speaker, UplinkGain, VoiceDetector, apply_audio_startup_config
 from yrobot.barge import BargeConfig, BargeDecision, BargeDetector
 from yrobot.config import Settings
+from yrobot.gesture import GestureDirector, load_recorded_moves
 from yrobot.motion import IDLE, LISTEN, SPEAK, Choreographer, SoundCompass, head_yaw_of
-from yrobot.realtime import Delta, RealtimeClient, ThinkFilter
+from yrobot.realtime import Delta, RealtimeClient, ThinkFilter, prepare_voice_payload
 from yrobot.session import ConversationMemory, RotationPolicy
 from yrobot.turn import TurnGate
 from yrobot.vision import LatestCamera, VisionStats
@@ -81,9 +82,25 @@ class Conversation:
                 fast_unexplained_db=settings.barge_fast_unexplained_db,
             )
         )
-        self._rotation = RotationPolicy(settings.session_budget_s, settings.kv_budget_tokens)
+        self._rotation = RotationPolicy(
+            settings.session_budget_s,
+            settings.kv_budget_tokens,
+            grace_s=min(
+                15.0,
+                max(
+                    5.0,
+                    (295.0 if settings.realtime_mode == "video" else 590.0)
+                    - settings.session_budget_s,
+                ),
+            ),
+        )
         self._memory = ConversationMemory()
-        self._choreo = Choreographer(mini)
+        self._voice_payload = prepare_voice_payload(settings)
+        recorded_moves = (
+            load_recorded_moves(settings.emotions_library) if settings.emotions_library else None
+        )
+        self._gesture_director = GestureDirector(recorded_moves=recorded_moves)
+        self._choreo = Choreographer(mini, speech_energy=self._speaker.speech_envelope)
         self._compass = SoundCompass(
             mini.media,
             current_head_yaw=self._current_head_yaw,
@@ -95,6 +112,7 @@ class Conversation:
         self._last_voice_at = -1e9
         self._last_user_onset_at = -1e9
         self._confirmed_voice_until = -1e9
+        self._chunk_had_user_voice = False
         self._server_kv: float | None = None
         self._video_kv_est = 0.0
         self._last_logged_audio_onset_at = -1e9
@@ -116,65 +134,107 @@ class Conversation:
         )
 
     def run(self) -> None:
-        self._mini.media.start_recording()
-        self._mini.media.start_playing()
-        # Pollen's reference waits for the GStreamer pipelines to materialize
-        # before writing/reading back XVF controls.
-        self._stop.wait(AUDIO_PIPELINE_WARMUP_S)
-        apply_audio_startup_config(self._mini.media)
-        self._mini.enable_wobbling()
-        if self._s.head_tracking_weight > 0:
-            self._mini.start_head_tracking(weight=self._s.head_tracking_weight)
-        self._speaker.start()
-        self._choreo.start()
-        self._compass.start()
-        if self._camera is not None:
-            self._camera.start()
+        started_recording = False
+        started_playing = False
+        started_wobbling = False
+        started_tracking = False
         try:
+            self._mini.media.start_recording()
+            started_recording = True
+            self._mini.media.start_playing()
+            started_playing = True
+            # Pollen's reference waits for the GStreamer pipelines to materialize
+            # before writing/reading back XVF controls.
+            if self._stop.wait(AUDIO_PIPELINE_WARMUP_S):
+                return
+            apply_audio_startup_config(self._mini.media)
+            self._mini.enable_wobbling()
+            started_wobbling = True
+            if self._s.head_tracking_weight > 0:
+                self._mini.start_head_tracking(weight=self._s.head_tracking_weight)
+                started_tracking = True
+            self._speaker.start()
+            self._choreo.start()
+            self._compass.start()
+            if self._camera is not None:
+                self._camera.start()
             while not self._stop.is_set():
-                self._one_session()
-                self._stop.wait(self._s.reconnect_delay_s)
+                planned_rotation = self._one_session()
+                if self._stop.is_set():
+                    break
+                if not planned_rotation:
+                    self._stop.wait(self._s.reconnect_delay_s)
         finally:
             self._compass.close()
             self._choreo.close()
             self._speaker.close()
             if self._camera is not None:
                 self._camera.close()
-            self._compass.join(timeout=2)
-            self._choreo.join(timeout=2)
-            self._speaker.join(timeout=2)
+            for thread in (self._compass, self._choreo, self._speaker):
+                if thread.is_alive():
+                    thread.join(timeout=2)
             if self._camera is not None:
-                self._camera.join(timeout=2)
+                if self._camera.is_alive():
+                    self._camera.join(timeout=2)
                 self._log_vision_stats("total", self._camera.stats())
-            self._mini.media.stop_recording()
+            if started_wobbling:
+                try:
+                    self._mini.disable_wobbling()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("disable_wobbling failed: %s", exc)
+            if started_tracking:
+                try:
+                    self._mini.stop_head_tracking()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("stop_head_tracking failed: %s", exc)
+            try:
+                self._mini.set_automatic_body_yaw(False)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("set_automatic_body_yaw(False) failed: %s", exc)
+            if started_playing:
+                try:
+                    self._mini.media.stop_playing()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("stop_playing failed: %s", exc)
+            if started_recording:
+                try:
+                    self._mini.media.stop_recording()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("stop_recording failed: %s", exc)
 
     # -- session ------------------------------------------------------------
 
-    def _one_session(self) -> None:
+    def _one_session(self) -> bool:
         self._session_dead.clear()
         self._captions = ThinkFilter()
         self._server_kv = None
         self._video_kv_est = 0.0
         self._last_logged_audio_onset_at = -1e9
         self._input_sequence = 0
+        self._chunk_had_user_voice = False
         self._barge.reset()
         self._rotation.reset()
         self._session_sequence += 1
         session_sequence = self._session_sequence
         with self._turn_lock:
             self._gate = TurnGate()
+            self._gesture_director.reset_turn()
         client = RealtimeClient(
             self._s,
             on_delta=lambda delta: self._on_delta(delta, session_sequence),
             on_closed=lambda reason: self._on_closed(reason, session_sequence),
             system_prompt=self._memory.prompt(self._s.effective_system_prompt),
+            voice_payload=self._voice_payload,
         )
         try:
-            client.open()
+            client.open(stop_event=self._stop)
+        except InterruptedError:
+            client.close(reason="user_stop")
+            return False
         except Exception as exc:  # noqa: BLE001 — queue/backend failures are routine
             logger.warning("session open failed: %s", exc)
             client.close()
-            return
+            return False
         if self._last_session_ended_at is not None:
             logger.info(
                 "session %d handoff gap %.0f ms",
@@ -182,7 +242,7 @@ class Conversation:
                 (time.monotonic() - self._last_session_ended_at) * 1000,
             )
         try:
-            self._uplink_loop(client)
+            return self._uplink_loop(client)
         finally:
             self._last_session_ended_at = time.monotonic()
             # A transport/session boundary is also a playback boundary.
@@ -190,10 +250,13 @@ class Conversation:
             # reconnecting one.
             with self._turn_lock:
                 final_epoch = self._speaker.interrupt()
+                self._memory.mark_turn_end()
+                self._gesture_director.reset_turn()
+            self._choreo.cancel_gesture(self._last_session_ended_at)
             client.close(reason="rollover" if not self._stop.is_set() else "user_stop")
             self._speaker.wait_flushed(final_epoch, timeout=0.5)
 
-    def _uplink_loop(self, client: RealtimeClient) -> None:
+    def _uplink_loop(self, client: RealtimeClient) -> bool:
         chunk_frames = self._s.chunk_ms // 20
         frames: list[np.ndarray] = []
         packets: queue.Queue[UplinkPacket] = queue.Queue(maxsize=4)
@@ -227,7 +290,7 @@ class Conversation:
                     timed_out = self._gate.timed_out(now)
                 if timed_out:
                     logger.error("barge-in boundary timed out; reconnecting instead of replaying")
-                    return
+                    return False
                 # MiniCPM-o 4.5 only advances on complete one-second units.
                 # A partial force packet can produce a synthetic listen while
                 # never executing the force override, so never flush early.
@@ -235,15 +298,18 @@ class Conversation:
                     continue
                 raw_chunk = np.concatenate(frames[:chunk_frames])
                 del frames[:chunk_frames]
+                had_user_voice = self._chunk_had_user_voice
+                self._chunk_had_user_voice = False
                 chunk = self._agc.process(
                     raw_chunk,
                     playback_active=self._speaker.playing(now),
-                    confirmed_user_voice=self._confirmed_user_active(now),
+                    confirmed_user_voice=had_user_voice,
                 )
                 self._input_sequence += 1
                 input_id = f"input_{self._input_sequence:08d}"
                 with self._turn_lock:
-                    force_listen = self._gate.chunk_force_listen(now)
+                    force_listen = self._gate.chunk_force_listen()
+                    flush_backlog = self._gate.consume_flush_backlog()
                 self._enqueue_packet(
                     packets,
                     UplinkPacket(
@@ -252,9 +318,8 @@ class Conversation:
                         captured_at=now,
                         input_id=input_id,
                     ),
-                    # Prioritize the first causally valid force unit over stale
-                    # queued silence/echo on a congested wireless uplink.
-                    flush_backlog=force_listen,
+                    # Flush stale silent/echo backlog once on the first forced unit.
+                    flush_backlog=flush_backlog,
                 )
                 busy = self._speaker.audible(now) or self._confirmed_user_active(now)
                 kv_est += (KV_PER_S_BUSY if busy else KV_PER_S_IDLE) * len(raw_chunk) / 16_000
@@ -268,7 +333,8 @@ class Conversation:
                         rotation_kv,
                         " server" if self._server_kv is not None else " estimated",
                     )
-                    return
+                    return True
+            return False
         finally:
             sender_halt.set()
             sender.join(timeout=2)
@@ -292,6 +358,13 @@ class Conversation:
             jpeg = camera.take_latest() if camera is not None else None
             started = time.monotonic()
             queue_ms = (started - packet.captured_at) * 1000
+            if packet.force_listen:
+                with self._turn_lock:
+                    self._gate.force_sent(
+                        packet.input_id,
+                        started,
+                        captured_at=packet.captured_at,
+                    )
             try:
                 client.send_chunk(
                     packet.audio,
@@ -306,8 +379,6 @@ class Conversation:
             sent_at = time.monotonic()
             send_ms = (sent_at - started) * 1000
             if packet.force_listen:
-                with self._turn_lock:
-                    self._gate.force_sent(packet.input_id, sent_at)
                 logger.info(
                     "force_listen sent: %.0f ms from user onset, %.0f ms queue age, "
                     "%.0f ms websocket",
@@ -371,26 +442,32 @@ class Conversation:
         # future after a delayed device read.
         now = time.monotonic() - FRAME_S * max(0, len(out) - 1)
         for frame in out:
-            robot_sounding = self._speaker.sounding(now)
+            echo_active = self._speaker.echo_active(now)
             robot_turn_live = self._speaker.audible(now)
-            voiced = self._detector.process(frame, now, floor_frozen=robot_sounding)
+            voiced = self._detector.process(frame, now, floor_frozen=echo_active)
             if robot_turn_live and not self._gate_latched():
-                decision = self._barge.process(
-                    frame,
-                    voiced=voiced,
-                    raw_streak=self._detector.streak,
-                    now=now,
-                    echo_match=self._speaker.echo_match,
-                )
-                if decision is not None:
-                    self._begin_barge(now, decision=decision)
+                if not echo_active:
+                    self._barge.reset()
+                    if voiced:
+                        self._begin_barge(now)
+                else:
+                    decision = self._barge.process(
+                        frame,
+                        voiced=voiced,
+                        raw_streak=self._detector.streak,
+                        now=now,
+                        echo_match=self._speaker.echo_match,
+                    )
+                    if decision is not None:
+                        self._begin_barge(now, decision=decision)
             else:
                 self._barge.reset()
             # Once a barge is latched, every voiced frame keeps force sticky.
             # While the robot is silent, ordinary user speech still drives
             # DoA/camera activity without creating an interruption.
-            if voiced and (not robot_sounding or self._gate_latched()):
+            if voiced and (not echo_active or self._gate_latched()):
                 self._mark_user_voice(now)
+                self._chunk_had_user_voice = True
                 with self._turn_lock:
                     self._gate.user_frame(True, False, now)
             now += FRAME_S
@@ -414,10 +491,14 @@ class Conversation:
             started = self._gate.user_frame(True, True, now)
             if started:
                 self._captions = ThinkFilter()
+                self._gesture_director.reset_turn()
+                self._memory.mark_turn_end()
                 epoch = self._speaker.interrupt()
         if started:
+            self._choreo.cancel_gesture(now)
             onset_at = decision.onset_at if decision is not None else now
             self._mark_user_voice(onset_at)
+            self._chunk_had_user_voice = True
             if decision is None:
                 logger.info(
                     "barge-in: local playback discarded at epoch %d (mic %.1f dB); "
@@ -487,7 +568,9 @@ class Conversation:
                 was_latched = self._gate.latched
                 acknowledged = self._gate.model_listen(now, delta.input_id)
                 if not self._gate.latched:
-                    self._speaker.utterance_end()
+                    self._speaker.utterance_end(self._speaker.epoch)
+                    self._memory.mark_turn_end()
+                    self._gesture_director.reset_turn()
             if acknowledged:
                 logger.info(
                     "force_listen acknowledged by %s: waiting for user turn end",
@@ -519,14 +602,21 @@ class Conversation:
                     delta.response_id or "unknown",
                 )
         elif delta.kind == "text":
+            clip = None
+            caption = ""
             with self._turn_lock:
                 was_latched = self._gate.latched
                 allowed = self._gate.model_text(now, delta.response_id)
-                fragment = self._captions.feed(delta.text) if allowed else ""
-                caption = fragment.strip()
-                self._memory.append_assistant(fragment)
+                if allowed:
+                    fragment = self._captions.feed(delta.text)
+                    clean_fragment, clip = self._gesture_director.feed_text(fragment, now)
+                    caption = clean_fragment.strip()
+                    self._memory.append_assistant(clean_fragment)
             if was_latched and allowed:
                 logger.info("barge-in boundary complete: accepting new model response")
+            if clip is not None:
+                self._choreo.trigger_gesture(clip, now)
+                logger.info("gesture triggered by model: %s", clip.name)
             if caption:
                 logger.info("robot: %s", caption)
 

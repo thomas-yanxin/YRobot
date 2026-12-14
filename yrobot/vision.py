@@ -55,7 +55,8 @@ class SceneChangeDetector:
         self._threshold = threshold
         self._previous: np.ndarray | None = None
 
-    def changed(self, bgr_frame: np.ndarray) -> bool:
+    def inspect(self, bgr_frame: np.ndarray) -> tuple[bool, np.ndarray]:
+        """Compute a 16x16 luminance signature and compare without committing."""
         height, width = bgr_frame.shape[:2]
         ys = np.linspace(0, height - 1, self.GRID, dtype=np.intp)
         xs = np.linspace(0, width - 1, self.GRID, dtype=np.intp)
@@ -63,10 +64,14 @@ class SceneChangeDetector:
         # BGR luminance weights; absolute lighting changes count as scene
         # changes because they are often meaningful to a situated robot.
         signature = 0.114 * sample[..., 0] + 0.587 * sample[..., 1] + 0.299 * sample[..., 2]
-        previous, self._previous = self._previous, signature
-        if previous is None:
-            return True
-        return float(np.mean(np.abs(signature - previous))) / 255.0 >= self._threshold
+        if self._previous is None:
+            return True, signature
+        delta = float(np.mean(np.abs(signature - self._previous))) / 255.0
+        return delta >= self._threshold, signature
+
+    def commit_signature(self, signature: np.ndarray) -> None:
+        """Record a previously inspected signature as the new baseline."""
+        self._previous = signature
 
 
 @dataclass(frozen=True)
@@ -141,41 +146,53 @@ class LatestCamera(threading.Thread):
                 continue
             next_capture = now + self._capture_period_s
             try:
-                jpeg, changed = self._capture()
+                self._capture(now)
             except Exception as exc:  # noqa: BLE001 - a camera miss must not kill audio
                 logger.debug("camera capture skipped: %s", exc)
                 with self._lock:
                     self._stats = self._with_stat(failures=1)
-                continue
-            if not jpeg:
-                continue
-            publish = (
-                changed
-                or self._active(now)
-                or now - self._last_published_at >= self._idle_heartbeat_s
-            )
-            with self._lock:
-                self._stats = self._with_stat(captured=1, changed=int(changed))
-                if not publish:
-                    continue
-                self._sequence += 1
-                self._latest = (self._sequence, jpeg)
-                self._last_published_at = now
-                self._stats = self._with_stat(published=1)
 
-    def _capture(self) -> tuple[bytes | None, bool]:
+    def _should_publish(self, changed: bool, now: float) -> bool:
+        return (
+            changed
+            or self._active(now)
+            or now - self._last_published_at >= self._idle_heartbeat_s
+        )
+
+    def _capture(self, now: float) -> None:
         if cv2 is not None:
             frame = self._media.get_frame()
             if frame is None:
-                return None, False
-            return shrink_jpeg(frame), self._scene.changed(frame)
+                return
+            changed, sig = self._scene.inspect(frame)
+            publish = self._should_publish(changed, now)
+            with self._lock:
+                self._stats = self._with_stat(captured=1, changed=int(changed))
+            if not publish:
+                return
+            jpeg = shrink_jpeg(frame)
+            if not jpeg:
+                return
+            self._scene.commit_signature(sig)
+        else:
+            jpeg = self._media.get_frame_jpeg()
+            # Without an image decoder, exact equality still removes static test
+            # sources; real cameras safely fall back to the continuous 1 fps path.
+            changed = jpeg != self._last_direct_jpeg
+            self._last_direct_jpeg = jpeg
+            if not jpeg:
+                return
+            publish = self._should_publish(changed, now)
+            with self._lock:
+                self._stats = self._with_stat(captured=1, changed=int(changed))
+            if not publish:
+                return
 
-        jpeg = self._media.get_frame_jpeg()
-        # Without an image decoder, exact equality still removes static test
-        # sources; real cameras safely fall back to the continuous 1 fps path.
-        changed = jpeg != self._last_direct_jpeg
-        self._last_direct_jpeg = jpeg
-        return jpeg, changed
+        with self._lock:
+            self._sequence += 1
+            self._latest = (self._sequence, jpeg)
+            self._last_published_at = now
+            self._stats = self._with_stat(published=1)
 
     def _with_stat(self, **increments: int) -> VisionStats:
         values = {

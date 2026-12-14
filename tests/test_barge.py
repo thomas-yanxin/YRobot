@@ -107,3 +107,48 @@ def test_short_xvf_suppression_gap_preserves_real_barge():
     )
     assert decision is not None
     assert decision.path == "safe"
+
+
+def test_crisp_plosive_speech_with_moderate_crest_takes_fast_path():
+    detector = BargeDetector(BargeConfig())
+    # Build 7 frames (140 ms) with a crisp plosive peak giving 7.0 < crest <= 8.5.
+    frames = [_speech_frame(i) for i in range(7)]
+    peak_val = float(np.sqrt(np.mean(np.square(frames[0])))) * 7.8
+    frames[3] = frames[3].copy()
+    frames[3][10] = peak_val
+    candidate = np.concatenate(frames)
+    crest = float(np.max(np.abs(candidate))) / float(np.sqrt(np.mean(np.square(candidate))))
+    assert 7.0 < crest <= 8.5
+
+    decision = None
+    for idx, frame in enumerate(frames):
+        decision = detector.process(
+            frame,
+            voiced=(idx + 1) >= 3,
+            raw_streak=idx + 1,
+            now=idx * 0.02,
+            echo_match=lambda _cand, _now: EchoMatch(similarity=0.2, unexplained_db=-30.0),
+        )
+    assert decision is not None
+    assert decision.path == "fast"
+
+
+def test_impulsive_knock_above_crest_ceiling_is_blocked_from_fast_path():
+    detector = BargeDetector(BargeConfig())
+    frames = [_speech_frame(i) for i in range(7)]
+    frames[3] = frames[3].copy()
+    frames[3][10] = 0.5  # strong impulsive knock -> crest > 8.5
+    candidate = np.concatenate(frames)
+    crest = float(np.max(np.abs(candidate))) / float(np.sqrt(np.mean(np.square(candidate))))
+    assert crest > 8.5
+
+    decision = None
+    for idx, frame in enumerate(frames):
+        decision = detector.process(
+            frame,
+            voiced=(idx + 1) >= 3,
+            raw_streak=idx + 1,
+            now=idx * 0.02,
+            echo_match=lambda _cand, _now: EchoMatch(similarity=0.2, unexplained_db=-26.0),
+        )
+    assert decision is None

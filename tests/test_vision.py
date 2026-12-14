@@ -30,9 +30,11 @@ def test_shrink_jpeg_keeps_small_frames_and_handles_none():
 def test_scene_change_detector_ignores_small_noise_but_sees_new_scene():
     detector = SceneChangeDetector(threshold=0.04)
     base = np.full((64, 64, 3), 80, np.uint8)
-    assert detector.changed(base)
-    assert not detector.changed(np.full_like(base, 84))
-    assert detector.changed(np.full_like(base, 160))
+    changed0, sig0 = detector.inspect(base)
+    assert changed0 is True
+    detector.commit_signature(sig0)
+    assert detector.inspect(np.full_like(base, 84))[0] is False
+    assert detector.inspect(np.full_like(base, 160))[0] is True
 
 
 def test_latest_camera_keeps_only_newest_frame_while_active(monkeypatch):
@@ -86,6 +88,136 @@ def test_idle_camera_deduplicates_static_scene_but_keeps_heartbeat(monkeypatch):
         assert camera.take_latest() is None
         time.sleep(0.18)
         assert camera.take_latest() == b"same-frame"
+    finally:
+        camera.close()
+        camera.join(timeout=2)
+
+
+def test_scene_change_detector_gradual_drift_triggers_against_baseline():
+    detector = SceneChangeDetector(threshold=0.04)
+    base = np.full((64, 64, 3), 80, np.uint8)
+
+    changed, sig0 = detector.inspect(base)
+    assert changed is True
+    detector.commit_signature(sig0)
+
+    # +6 (~2.35% per frame, below 4% single-step threshold) accumulates to +12 (~4.71%).
+    step1 = np.full((64, 64, 3), 86, np.uint8)
+    changed1, _ = detector.inspect(step1)
+    assert changed1 is False
+
+    step2 = np.full((64, 64, 3), 92, np.uint8)
+    changed2, sig2 = detector.inspect(step2)
+    assert changed2 is True
+    detector.commit_signature(sig2)
+
+    # +5 (~1.96% per frame) across 3 frames reaches +15 (~5.88% >= 4%) against 92.
+    assert detector.inspect(np.full((64, 64, 3), 97, np.uint8))[0] is False
+    assert detector.inspect(np.full((64, 64, 3), 102, np.uint8))[0] is False
+    changed3, sig3 = detector.inspect(np.full((64, 64, 3), 107, np.uint8))
+    assert changed3 is True
+    detector.commit_signature(sig3)
+
+
+def test_idle_camera_skips_shrink_jpeg_until_heartbeat(monkeypatch):
+    if vision_module.cv2 is None:
+        monkeypatch.setattr(vision_module, "cv2", object())
+
+    encode_calls = 0
+
+    def fake_shrink(frame):
+        nonlocal encode_calls
+        encode_calls += 1
+        return b"fake-jpeg"
+
+    monkeypatch.setattr(vision_module, "shrink_jpeg", fake_shrink)
+
+    static_frame = np.full((64, 64, 3), 80, np.uint8)
+
+    class StaticFrameMedia:
+        def get_frame(self):
+            return static_frame
+
+    camera = LatestCamera(
+        StaticFrameMedia(),
+        active=lambda now: False,
+        capture_period_s=0.02,
+        idle_heartbeat_s=0.25,
+    )
+    camera.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while camera.take_latest() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert encode_calls == 1
+        assert camera.stats().published == 1
+
+        # Capture multiple unchanged idle frames before heartbeat elapses.
+        time.sleep(0.11)
+        stats_mid = camera.stats()
+        assert stats_mid.captured >= 3
+        assert stats_mid.published == 1
+        assert encode_calls == 1
+        assert camera.take_latest() is None
+
+        # Once idle_heartbeat_s elapses, one heartbeat frame is encoded & published.
+        deadline = time.monotonic() + 1.0
+        heartbeat_jpeg = None
+        while time.monotonic() < deadline:
+            heartbeat_jpeg = camera.take_latest()
+            if heartbeat_jpeg is not None:
+                break
+            time.sleep(0.01)
+        assert heartbeat_jpeg == b"fake-jpeg"
+        stats_end = camera.stats()
+        assert stats_end.published >= 2
+        assert encode_calls == stats_end.published
+        assert encode_calls < stats_end.captured
+    finally:
+        camera.close()
+        camera.join(timeout=2)
+
+
+def test_idle_camera_detects_gradual_luminance_drift(monkeypatch):
+    if vision_module.cv2 is None:
+        monkeypatch.setattr(vision_module, "cv2", object())
+
+    encoded_values: list[int] = []
+
+    def fake_shrink(frame):
+        val = int(frame[0, 0, 0])
+        encoded_values.append(val)
+        return f"jpeg-{val}".encode()
+
+    monkeypatch.setattr(vision_module, "shrink_jpeg", fake_shrink)
+
+    levels = [80, 85, 90, 95]
+
+    class DriftMedia:
+        def __init__(self):
+            self.idx = 0
+
+        def get_frame(self):
+            val = levels[min(self.idx, len(levels) - 1)]
+            self.idx += 1
+            return np.full((64, 64, 3), val, np.uint8)
+
+    camera = LatestCamera(
+        DriftMedia(),
+        active=lambda now: False,
+        capture_period_s=0.02,
+        idle_heartbeat_s=10.0,
+        scene_threshold=0.04,
+    )
+    camera.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while camera.stats().published < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert encoded_values == [80, 95]
+        assert camera.stats().captured >= 4
+        assert camera.stats().changed == 2
+        assert camera.take_latest() == b"jpeg-95"
     finally:
         camera.close()
         camera.join(timeout=2)

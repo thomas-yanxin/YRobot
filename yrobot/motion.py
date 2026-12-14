@@ -26,6 +26,8 @@ from collections.abc import Callable
 
 import numpy as np
 
+from yrobot.gesture import GestureClip, GestureOffset, add_offsets, scale_offset
+
 logger = logging.getLogger(__name__)
 
 IDLE, LISTEN, SPEAK = "idle", "listen", "speak"
@@ -128,13 +130,6 @@ class SoundCompass(threading.Thread):
                 self._on_target(target)
 
 
-def circular_mean(angles: list[float]) -> float:
-    return math.atan2(
-        sum(math.sin(a) for a in angles) / len(angles),
-        sum(math.cos(a) for a in angles) / len(angles),
-    )
-
-
 def weighted_circular_mean(samples: list[tuple[float, float]]) -> float:
     """Circular mean for ``(angle, positive weight)`` samples."""
     total = sum(weight for _, weight in samples)
@@ -182,6 +177,10 @@ class Choreographer(threading.Thread):
 
     RATE_HZ = 50
     YAW_LIMIT = 2.4  # rad, stay inside the ±160° body envelope
+    MAX_PITCH_ROLL = 0.65  # rad, physical Stewart platform tilt limit
+    MAX_HEAD_BODY_DELTA = 1.05  # rad, neck/cable yaw separation limit
+    GESTURE_CANCEL_FADE_S = 0.12
+    BODY_RELEASE_FREEZE = 0.65
     # Keep breathing, speech wobble and the largest idle saccade head-only.
     # Once a sustained gaze clears this threshold, the slower body spring
     # catches up until the head is nearly parallel again.
@@ -189,23 +188,32 @@ class Choreographer(threading.Thread):
     BODY_FOLLOW_RELEASE_RAD = 0.08
     ANTENNA_NEUTRAL = 0.17
 
-    def __init__(self, mini) -> None:
+    def __init__(
+        self,
+        mini,
+        *,
+        speech_energy: Callable[[float], float] | None = None,
+    ) -> None:
         super().__init__(name="yrobot-motion", daemon=True)
         self._mini = mini
+        self._speech_energy = speech_energy
         self._halt = threading.Event()
         self._mode = IDLE
         self._mode_blend = {IDLE: 1.0, LISTEN: 0.0, SPEAK: 0.0}
         self._gaze = GazeSpring()
+        self._gaze_target_set = False
         self._body_yaw = GazeSpring(omega=3.0, max_vel=0.8)
-        self._body_yaw_initialized = False
+        self._pose_initialized = False
         self._body_following = False
         self._last_voice_at = -1e9
         self._saccade_yaw = GazeSpring(omega=10.0, max_vel=1.2)
         self._saccade_pitch = GazeSpring(omega=10.0, max_vel=0.8)
         self._next_saccade_at = 0.0
         self._antennas = np.array([self.ANTENNA_NEUTRAL, self.ANTENNA_NEUTRAL])
-        self._still_until = 0.0
-        self._still = 0.0  # blended stillness scalar, continuous like modes
+        self._gesture_lock = threading.Lock()
+        self._active_gesture: tuple[GestureClip, float] | None = None
+        self._fading_gesture: tuple[GestureOffset, float, float] | None = None
+        self._gesture_body_yaw = 0.0
 
     # -- thread-safe inputs -------------------------------------------------
 
@@ -214,23 +222,33 @@ class Choreographer(threading.Thread):
 
     def set_gaze_target(self, world_yaw: float, now: float | None = None) -> None:
         self._gaze.target = max(-self.YAW_LIMIT, min(self.YAW_LIMIT, _wrap(world_yaw)))
+        self._gaze_target_set = True
         self._last_voice_at = time.monotonic() if now is None else now
 
     def current_yaw(self) -> float:
         return self._gaze.pos
 
-    def hold_still(self, until: float) -> None:
-        """Freeze all self-motion until ``until`` (monotonic time).
+    def trigger_gesture(self, clip: GestureClip, now: float | None = None) -> None:
+        """Start ``clip`` smoothly, cross-fading out any active gesture over 0.12 s."""
+        ts = time.monotonic() if now is None else now
+        with self._gesture_lock:
+            current = self._eval_gesture_locked(ts)
+            if self._is_nonzero_offset(current):
+                self._fading_gesture = (current, ts, ts + self.GESTURE_CANCEL_FADE_S)
+            else:
+                self._fading_gesture = None
+            self._active_gesture = (clip, ts)
 
-        Called when a barge candidate ducks playback: with the speaker
-        already silent, the motors are the robot's only remaining noise
-        source, and a servo knock during the verify window reads as voice.
-        Doubling as body language — the robot visibly stops to listen.
-        """
-        self._still_until = max(self._still_until, until)
-
-    def release_still(self) -> None:
-        self._still_until = 0.0
+    def cancel_gesture(self, now: float | None = None) -> None:
+        """Smoothly fade out the active gesture over 0.12 s."""
+        ts = time.monotonic() if now is None else now
+        with self._gesture_lock:
+            current = self._eval_gesture_locked(ts)
+            self._active_gesture = None
+            if self._is_nonzero_offset(current):
+                self._fading_gesture = (current, ts, ts + self.GESTURE_CANCEL_FADE_S)
+            else:
+                self._fading_gesture = None
 
     def close(self) -> None:
         self._halt.set()
@@ -239,10 +257,10 @@ class Choreographer(threading.Thread):
 
     def run(self) -> None:
         try:
-            self._mini.set_automatic_body_yaw(True)
+            self._mini.set_automatic_body_yaw(False)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("automatic body yaw unavailable: %s", exc)
-        self._initialize_body_yaw()
+            logger.warning("automatic body yaw configuration unavailable: %s", exc)
+        self._initialize_pose()
         dt = 1 / self.RATE_HZ
         t0 = time.monotonic()
         next_tick = t0
@@ -252,6 +270,7 @@ class Choreographer(threading.Thread):
             self._blend_modes(dt)
             pose, antennas = self._compose(t, now, dt)
             body_yaw = self._body_yaw_for(pose, dt)
+            pose = self._clamp_pose_to_body(pose, body_yaw)
             try:
                 self._mini.set_target(head=pose, antennas=antennas, body_yaw=body_yaw)
             except Exception as exc:  # noqa: BLE001
@@ -263,20 +282,33 @@ class Choreographer(threading.Thread):
             else:
                 next_tick = time.monotonic()  # never try to catch up with a jump
 
-    def _initialize_body_yaw(self) -> None:
-        """Seed the follower from the physical body so startup never snaps home."""
-        if self._body_yaw_initialized:
+    def _initialize_pose(self) -> None:
+        """Seed body and head gaze springs from physical poses so startup never snaps."""
+        if self._pose_initialized:
             return
-        current = 0.0
+        body_yaw = 0.0
         try:
             head_joints, _ = self._mini.get_current_joint_positions()
-            current = float(head_joints[0])
+            body_yaw = float(head_joints[0])
         except Exception:  # daemon read hiccup or a minimal test double
             pass
-        current = max(-self.YAW_LIMIT, min(self.YAW_LIMIT, current))
-        self._body_yaw.pos = current
-        self._body_yaw.target = current
-        self._body_yaw_initialized = True
+        body_yaw = max(-self.YAW_LIMIT, min(self.YAW_LIMIT, body_yaw))
+        self._body_yaw.pos = body_yaw
+        self._body_yaw.target = body_yaw
+
+        head_yaw = body_yaw
+        try:
+            physical_pose = np.asarray(self._mini.get_current_head_pose(), dtype=float)
+            if physical_pose.shape != (4, 4):
+                raise ValueError(f"unexpected head pose shape: {physical_pose.shape}")
+            head_yaw = head_yaw_of(physical_pose)
+        except Exception:
+            head_yaw = body_yaw
+        head_yaw = max(-self.YAW_LIMIT, min(self.YAW_LIMIT, _wrap(head_yaw)))
+        self._gaze.pos = head_yaw
+        if not self._gaze_target_set:
+            self._gaze.target = head_yaw
+        self._pose_initialized = True
 
     def _body_yaw_for(self, commanded_pose: np.ndarray, dt: float) -> float:
         """Follow physical head yaw without making the body copy small gestures.
@@ -287,7 +319,7 @@ class Choreographer(threading.Thread):
         all motion layers. The commanded pose is a safe fallback during a
         transient pose-read failure.
         """
-        self._initialize_body_yaw()
+        self._initialize_pose()
         try:
             physical_pose = np.asarray(self._mini.get_current_head_pose(), dtype=float)
             if physical_pose.shape != (4, 4):
@@ -303,11 +335,14 @@ class Choreographer(threading.Thread):
         if self._body_following and abs(delta) > self.BODY_FOLLOW_RELEASE_RAD:
             target = self._body_yaw.pos + delta
             self._body_yaw.target = max(-self.YAW_LIMIT, min(self.YAW_LIMIT, target))
+            freeze = 0.0
         else:
             self._body_following = False
             self._body_yaw.target = self._body_yaw.pos
+            freeze = self.BODY_RELEASE_FREEZE
 
-        return self._body_yaw.step(dt, freeze=self._still)
+        base_body_yaw = self._body_yaw.step(dt, freeze=freeze)
+        return max(-self.YAW_LIMIT, min(self.YAW_LIMIT, base_body_yaw + self._gesture_body_yaw))
 
     def _blend_modes(self, dt: float) -> None:
         """Cross-fade posture weights (~250 ms) so mode flips never step."""
@@ -317,49 +352,120 @@ class Choreographer(threading.Thread):
             blend = self._mode_blend[mode]
             self._mode_blend[mode] = blend + max(-rate, min(rate, goal - blend))
 
+    @staticmethod
+    def _is_nonzero_offset(offset: GestureOffset) -> bool:
+        return any(
+            abs(v) > 1e-7
+            for v in (
+                offset.roll,
+                offset.pitch,
+                offset.yaw,
+                offset.z,
+                offset.antennas[0],
+                offset.antennas[1],
+                offset.body_yaw,
+            )
+        )
+
+    def _eval_gesture_locked(self, now: float) -> GestureOffset:
+        total = GestureOffset()
+        if self._fading_gesture is not None:
+            snap, fade_start, fade_until = self._fading_gesture
+            if now < fade_until and fade_until > fade_start:
+                u = max(0.0, (now - fade_start) / (fade_until - fade_start))
+                w = 0.5 * (1.0 + math.cos(math.pi * u))
+                total = add_offsets(total, scale_offset(snap, w))
+            else:
+                self._fading_gesture = None
+        if self._active_gesture is not None:
+            clip, started_at = self._active_gesture
+            elapsed = now - started_at
+            if elapsed >= clip.duration:
+                self._active_gesture = None
+            elif elapsed > 0.0:
+                total = add_offsets(total, clip.evaluate(elapsed))
+        return total
+
+    def _prosody_scale(self, now: float) -> float:
+        if self._speech_energy is None:
+            return 1.0
+        try:
+            energy = float(self._speech_energy(now))
+        except Exception:  # noqa: BLE001
+            return 1.0
+        if not math.isfinite(energy):
+            return 1.0
+        energy = max(0.0, min(1.0, energy))
+        return 0.25 + 0.75 * energy
+
+    def _clamp_head_yaw(self, yaw: float, body_yaw: float) -> float:
+        delta = max(-self.MAX_HEAD_BODY_DELTA, min(self.MAX_HEAD_BODY_DELTA, yaw - body_yaw))
+        return max(-self.YAW_LIMIT, min(self.YAW_LIMIT, body_yaw + delta))
+
+    def _clamp_pose_to_body(self, pose: np.ndarray, body_yaw: float) -> np.ndarray:
+        raw_yaw = head_yaw_of(pose)
+        clamped_yaw = self._clamp_head_yaw(raw_yaw, body_yaw)
+        diff = clamped_yaw - raw_yaw
+        if abs(diff) <= 1e-9:
+            return pose
+        cd, sd = math.cos(diff), math.sin(diff)
+        rot_z = np.array([[cd, -sd, 0.0], [sd, cd, 0.0], [0.0, 0.0, 1.0]])
+        adjusted = pose.copy()
+        adjusted[:3, :3] = rot_z @ pose[:3, :3]
+        return adjusted
+
     def _compose(self, t: float, now: float, dt: float) -> tuple[np.ndarray, list[float]]:
         idle, listen, speak = (self._mode_blend[m] for m in (IDLE, LISTEN, SPEAK))
 
-        # Stillness ramps in ~150 ms; scales every oscillator so a freeze
-        # is silent (no servo noise) yet never steps.
-        still_goal = 1.0 if now < self._still_until else 0.0
-        self._still += max(-dt / 0.15, min(dt / 0.15, still_goal - self._still))
-        calm = 1.0 - 0.95 * self._still
-
         # Breathing — quieter while listening (attention), fuller when idle.
-        amp = (0.5 + 0.5 * idle) * calm
+        amp = 0.5 + 0.5 * idle
         z = 0.004 * amp * math.sin(2 * math.pi * 0.16 * t)
         pitch = 0.020 * amp * math.sin(2 * math.pi * 0.16 * t + 0.9)
         roll = 0.012 * amp * math.sin(2 * math.pi * 0.11 * t + 2.1)
 
         # Idle saccades: brief held glances, walked back when engaged.
-        if idle > 0.8 and now >= self._next_saccade_at and self._still < 0.1:
+        if idle > 0.8 and now >= self._next_saccade_at:
             self._next_saccade_at = now + random.uniform(4.0, 9.0)
             self._saccade_yaw.target = random.uniform(-0.25, 0.25)
             self._saccade_pitch.target = random.uniform(-0.10, 0.12)
         elif idle < 0.5:
             self._saccade_yaw.target = 0.0
             self._saccade_pitch.target = 0.0
-        sac_yaw = self._saccade_yaw.step(dt, freeze=self._still) * idle * calm
-        sac_pitch = self._saccade_pitch.step(dt, freeze=self._still) * idle * calm
+        sac_yaw = self._saccade_yaw.step(dt) * idle
+        sac_pitch = self._saccade_pitch.step(dt) * idle
 
-        # Conversation posture.
-        pitch += 0.06 * listen - 0.03 * speak  # lean in to listen, lift to speak
-        roll += 0.05 * listen * calm * math.sin(2 * math.pi * 0.05 * t)  # curious tilt
+        # Conversation posture + speech prosody micro-emphasis.
+        prosody = self._prosody_scale(now) if speak > 0.0 else 1.0
+        pitch += 0.06 * listen - 0.03 * speak
+        pitch += -0.025 * speak * prosody * math.sin(2 * math.pi * 2.6 * t)
+        roll += 0.05 * listen * math.sin(2 * math.pi * 0.05 * t)  # curious tilt
 
         # After long silence, drift the gaze home.
         if now - self._last_voice_at > 45.0:
             self._gaze.target *= 0.999
 
-        yaw = self._gaze.step(dt, freeze=self._still) + sac_yaw
-        pose = rpy_pose(roll, pitch + sac_pitch, yaw, z)
+        with self._gesture_lock:
+            gesture = self._eval_gesture_locked(now)
+        self._gesture_body_yaw = gesture.body_yaw
 
-        # Antennas: perked and still when listening, dancing when speaking.
+        yaw = self._gaze.step(dt) + sac_yaw + gesture.yaw
+        roll = max(-self.MAX_PITCH_ROLL, min(self.MAX_PITCH_ROLL, roll + gesture.roll))
+        pitch = max(
+            -self.MAX_PITCH_ROLL,
+            min(self.MAX_PITCH_ROLL, pitch + sac_pitch + gesture.pitch),
+        )
+        z = max(-0.035, min(0.035, z + gesture.z))
+        ref_body_yaw = max(
+            -self.YAW_LIMIT, min(self.YAW_LIMIT, self._body_yaw.pos + gesture.body_yaw)
+        )
+        yaw = self._clamp_head_yaw(yaw, ref_body_yaw)
+        pose = rpy_pose(roll, pitch, yaw, z)
+
+        # Antennas: perked and still when listening, prosody-scaled dance when speaking.
         target = self.ANTENNA_NEUTRAL * (1.0 - 0.6 * listen)
-        sway = 0.05 * idle * math.sin(2 * math.pi * 0.3 * t) + 0.10 * speak * math.sin(
+        sway = 0.05 * idle * math.sin(2 * math.pi * 0.3 * t) + 0.10 * speak * prosody * math.sin(
             2 * math.pi * 1.4 * t
         )
-        goal = np.array([target + sway, target - sway])
-        goal = goal * (1.0 - self._still) + self._antennas * self._still  # freeze in place
+        goal = np.array([target + sway + gesture.antennas[0], target - sway + gesture.antennas[1]])
         self._antennas += (goal - self._antennas) * min(dt / 0.12, 1.0)
         return pose, [float(self._antennas[0]), float(self._antennas[1])]
