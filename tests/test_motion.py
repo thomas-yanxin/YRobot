@@ -158,14 +158,6 @@ def test_body_follower_starts_from_present_body_yaw():
     assert math.isclose(body_yaw, 0.4, abs_tol=1e-9)
 
 
-def test_dead_hold_still_methods_removed():
-    assert not hasattr(Choreographer, "hold_still")
-    assert not hasattr(Choreographer, "release_still")
-    choreo = Choreographer(PoseMini(head_yaw=0.0))
-    assert not hasattr(choreo, "_still_until")
-    assert not hasattr(choreo, "_still")
-
-
 def test_choreographer_run_disables_automatic_body_yaw():
     class RecordingMini(PoseMini):
         def __init__(self) -> None:

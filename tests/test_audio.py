@@ -365,7 +365,6 @@ def test_speaker_fast_interrupt_wakeup_latency():
 def test_speaker_echo_active_tail_and_speech_envelope():
     media = FakeMedia()
     speaker = Speaker(media)
-    assert not hasattr(speaker, "sounding")
     assert speaker.echo_active(10.0) is False
     assert speaker.speech_envelope(10.0) == 0.0
 

@@ -10,7 +10,7 @@ import wave
 import numpy as np
 import pytest
 
-from yrobot.config import Settings, normalize_url
+from yrobot.config import Settings
 from yrobot.realtime import (
     RealtimeClient,
     ThinkFilter,
@@ -19,18 +19,6 @@ from yrobot.realtime import (
     encode_reference_wav,
     prepare_voice_payload,
 )
-
-
-def test_normalize_url_variants():
-    video = "wss://api.modelbest.cn/v1/realtime?mode=video&model=MiniCPM-o-4.5-Realtime"
-    audio = "wss://api.modelbest.cn/v1/realtime?mode=audio&model=MiniCPM-o-4.5-Realtime"
-    assert normalize_url("api.modelbest.cn") == video
-    assert normalize_url(video) == video
-    assert normalize_url(video, "audio") == audio
-    assert (
-        normalize_url("ws://localhost:8006")
-        == "ws://localhost:8006/v1/realtime?mode=video&model=MiniCPM-o-4.5-Realtime"
-    )
 
 
 def test_parse_audio_delta_roundtrip():

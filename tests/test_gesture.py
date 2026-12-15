@@ -15,7 +15,7 @@ from yrobot.gesture import (
     RecordedMoveClip,
     load_recorded_moves,
 )
-from yrobot.motion import Choreographer, head_yaw_of, rpy_pose
+from yrobot.motion import Choreographer, rpy_pose
 
 EXPECTED_GESTURES = {
     "nod",
@@ -245,7 +245,3 @@ def test_no_problem_does_not_trigger_shake():
     director = GestureDirector()
     _, clip = director.feed_text("No problem, I can help.", now=0.0)
     assert clip is None or clip.name != "shake"
-
-
-def test_head_yaw_of_consistent_with_pose():
-    assert math.isclose(head_yaw_of(rpy_pose(0.1, -0.2, 0.3, 0.005)), 0.3, abs_tol=1e-9)

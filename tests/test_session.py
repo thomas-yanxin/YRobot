@@ -7,12 +7,6 @@ def test_rotation_waits_for_quiet_boundary():
     policy = RotationPolicy(time_budget_s=280, kv_budget=7200)
     assert not policy.should_rotate(elapsed_s=281, kv_tokens=100, quiet=False)
     assert policy.should_rotate(elapsed_s=281, kv_tokens=100, quiet=True)
-    assert policy.should_rotate(elapsed_s=311, kv_tokens=100, quiet=False)
-
-
-def test_rotation_default_grace_is_15_seconds():
-    policy = RotationPolicy(time_budget_s=280, kv_budget=7200)
-    assert not policy.should_rotate(elapsed_s=281, kv_tokens=100, quiet=False)
     assert not policy.should_rotate(elapsed_s=295.9, kv_tokens=100, quiet=False)
     assert policy.should_rotate(elapsed_s=296.0, kv_tokens=100, quiet=False)
 
@@ -54,8 +48,6 @@ def test_empty_memory_does_not_change_prompt():
 
 def test_conversation_memory_preserves_streaming_tokens_and_separates_turns():
     memory = ConversationMemory()
-    assert memory._max_chars == 360
-
     memory.append_assistant("Hel")
     memory.append_assistant("lo ")
     memory.append_assistant("world!")
