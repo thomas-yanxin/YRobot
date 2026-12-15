@@ -14,8 +14,10 @@ Thread map (all communication is immutable data + atomic flags):
 from __future__ import annotations
 
 import logging
+import math
 import os
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -29,14 +31,21 @@ from yrobot.app_config import AppConfig, register_settings_routes
 from yrobot.audio import Microphone, Speaker, UplinkGain, VoiceDetector, apply_audio_startup_config
 from yrobot.barge import BargeConfig, BargeDecision, BargeDetector
 from yrobot.config import Settings
-from yrobot.gesture import GestureDirector, load_recorded_moves
-from yrobot.motion import IDLE, LISTEN, SPEAK, Choreographer, SoundCompass, head_yaw_of
+from yrobot.gesture import GESTURE_CATALOG, GestureDirector, load_recorded_moves
+from yrobot.motion import IDLE, LISTEN, MUTED, SPEAK, Choreographer, SoundCompass, head_yaw_of
+from yrobot.proprioception import AntennaPressDetector, FacePresenceTracker, ImuShockDetector
 from yrobot.realtime import Delta, RealtimeClient, ThinkFilter, prepare_voice_payload
 from yrobot.session import ConversationMemory, RotationPolicy
 from yrobot.turn import TurnGate
-from yrobot.vision import LatestCamera, VisionStats
+from yrobot.vision import CapturedFrame, LatestCamera, VisionStats
 
 logger = logging.getLogger(__name__)
+
+_VISUAL_DETAIL_CUE_RE = re.compile(
+    r"看不太清|看清|凑近看|放大看|读一下|写的是什么|看不清|让我仔细看|"
+    r"(?:look\s+closer|can['’]t\s+read|hard\s+to\s+see|zoom\s+in|read\s+the\s+text)",
+    re.IGNORECASE,
+)
 
 FRAME_S = 0.02
 AUDIO_PIPELINE_WARMUP_S = 1.0
@@ -78,6 +87,7 @@ class Conversation:
                 unexplained_db=settings.barge_unexplained_db,
                 confirm_ms=settings.barge_confirm_ms,
                 fast_confirm_ms=settings.barge_fast_confirm_ms,
+                hard_confirm_ms=settings.barge_hard_confirm_ms,
                 fast_echo_similarity=settings.barge_fast_echo_similarity,
                 fast_unexplained_db=settings.barge_fast_unexplained_db,
             )
@@ -100,12 +110,22 @@ class Conversation:
             load_recorded_moves(settings.emotions_library) if settings.emotions_library else None
         )
         self._gesture_director = GestureDirector(recorded_moves=recorded_moves)
-        self._choreo = Choreographer(mini, speech_energy=self._speaker.speech_envelope)
+        self._antenna_press = AntennaPressDetector()
+        self._imu_shock = ImuShockDetector()
+        self._face_tracker = FacePresenceTracker()
+        self._choreo = Choreographer(
+            mini,
+            speech_energy=self._speaker.speech_envelope,
+            wobbling_active=self._has_local_wobbling(),
+            tracked_face=self._latest_face,
+            head_tracking_weight=settings.head_tracking_weight,
+        )
         self._compass = SoundCompass(
             mini.media,
             current_head_yaw=self._current_head_yaw,
             user_active=self._confirmed_user_active,
             on_target=self._choreo.set_gaze_target,
+            tracked_face=self._latest_face,
         )
         self._captions = ThinkFilter()
         self._session_dead = threading.Event()
@@ -113,6 +133,10 @@ class Conversation:
         self._last_user_onset_at = -1e9
         self._confirmed_voice_until = -1e9
         self._chunk_had_user_voice = False
+        self._privacy_muted = False
+        self._handling_until = -1e9
+        self._slow_uplink_until = -1e9
+        self._last_proprioception_poll = -1e9
         self._server_kv: float | None = None
         self._video_kv_est = 0.0
         self._last_logged_audio_onset_at = -1e9
@@ -123,15 +147,24 @@ class Conversation:
             LatestCamera(
                 mini.media,
                 active=lambda now: (
-                    now - self._last_voice_at < ACTIVE_WINDOW_S or self._speaker.audible(now)
+                    not self._privacy_muted
+                    and (now - self._last_voice_at < ACTIVE_WINDOW_S or self._speaker.audible(now))
                 ),
                 capture_period_s=settings.frame_period_active_s,
                 idle_heartbeat_s=settings.frame_period_idle_s,
                 scene_threshold=settings.scene_change_threshold,
+                is_still=self._choreo.is_still,
             )
             if settings.send_video
             else None
         )
+
+    def _has_local_wobbling(self) -> bool:
+        audio = getattr(getattr(self._mini, "media", None), "audio", None)
+        return callable(getattr(audio, "enable_wobbling", None))
+
+    def _latest_face(self):
+        return self._face_tracker.latest_face
 
     def run(self) -> None:
         started_recording = False
@@ -216,6 +249,11 @@ class Conversation:
         self._rotation.reset()
         self._session_sequence += 1
         session_sequence = self._session_sequence
+        if session_sequence > 1:
+            self._memory.update_context(
+                face_present=self._face_tracker.present,
+                gaze_deg=math.degrees(self._choreo.current_yaw()),
+            )
         with self._turn_lock:
             self._gate = TurnGate()
             self._gesture_director.reset_turn()
@@ -235,6 +273,8 @@ class Conversation:
             logger.warning("session open failed: %s", exc)
             client.close()
             return False
+        if self._camera is not None:
+            self._camera.request_immediate()
         if self._last_session_ended_at is not None:
             logger.info(
                 "session %d handoff gap %.0f ms",
@@ -291,6 +331,10 @@ class Conversation:
                 if timed_out:
                     logger.error("barge-in boundary timed out; reconnecting instead of replaying")
                     return False
+                if self._privacy_muted:
+                    frames.clear()
+                    self._stop.wait(0.02)
+                    continue
                 # MiniCPM-o 4.5 only advances on complete one-second units.
                 # A partial force packet can produce a synthetic listen while
                 # never executing the force override, so never flush early.
@@ -355,8 +399,16 @@ class Conversation:
                 packet = packets.get(timeout=0.05)
             except queue.Empty:
                 continue
-            jpeg = camera.take_latest() if camera is not None else None
+            captured: CapturedFrame | None = None
+            if camera is not None and not self._privacy_muted:
+                captured = camera.take_latest_frame()
+            jpeg = captured.jpeg if captured is not None else None
+            max_slices = captured.max_slice_nums if captured is not None else 1
+            hd_frame = bool(captured is not None and captured.hd)
             started = time.monotonic()
+            if hd_frame and started < getattr(self, "_slow_uplink_until", -1e9):
+                max_slices = 1
+                hd_frame = False
             queue_ms = (started - packet.captured_at) * 1000
             if packet.force_listen:
                 with self._turn_lock:
@@ -366,12 +418,21 @@ class Conversation:
                         captured_at=packet.captured_at,
                     )
             try:
-                client.send_chunk(
-                    packet.audio,
-                    jpeg,
-                    packet.force_listen,
-                    packet.input_id,
-                )
+                if max_slices > 1:
+                    client.send_chunk(
+                        packet.audio,
+                        jpeg,
+                        packet.force_listen,
+                        packet.input_id,
+                        max_slice_nums=max_slices,
+                    )
+                else:
+                    client.send_chunk(
+                        packet.audio,
+                        jpeg,
+                        packet.force_listen,
+                        packet.input_id,
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.info("uplink ended: %s", exc)
                 self._session_dead.set()
@@ -387,9 +448,12 @@ class Conversation:
                     send_ms,
                 )
             if jpeg is not None:
-                self._video_kv_est += KV_PER_FRAME
+                slices_used = 1 if max_slices == 1 else 1 + max_slices
+                self._video_kv_est += KV_PER_FRAME * slices_used
                 if camera is not None:
-                    camera.mark_sent()
+                    camera.mark_sent(hd=hd_frame)
+            if send_ms > 250:
+                self._slow_uplink_until = sent_at + 15.0
             if send_ms > 300 or queue_ms > 150:
                 logger.warning(
                     "slow uplink: websocket %.0f ms, queue age %.0f ms, depth %d, video=%s",
@@ -429,19 +493,89 @@ class Conversation:
         packets.put_nowait(packet)
         logger.error("uplink backlog full: dropped oldest audio chunk")
 
-    def _process_mic(self) -> list[np.ndarray]:
-        """Read mic frames; run VAD, barge-in and posture per 20 ms frame.
+    def _poll_proprioception(self, now: float) -> None:
+        if now - self._last_proprioception_poll < 0.06:
+            return
+        self._last_proprioception_poll = now
 
-        The XVF3800 profile conditions double-talk before WebRTC VAD. Clear,
-        speech-shaped near-end evidence takes the fast path; ambiguous sound
-        keeps the longer echo-aware confirmation that rejects motor knocks.
-        """
+        # 1. Face enter/leave (from already-running daemon YuNet tracker).
+        try:
+            face = self._mini.get_tracked_face(wait=False)
+        except Exception:  # noqa: BLE001
+            face = None
+        face_ev = self._face_tracker.process(face, now)
+        if face_ev is not None:
+            logger.info("proprioception %s", face_ev.kind)
+            self._memory.update_context(last_event=face_ev.kind)
+            if face_ev.kind == "face_enter" and self._camera is not None:
+                self._camera.request_immediate()
+
+        # 2. IMU shock / pickup (Wireless hardware only; safe no-op on None).
+        try:
+            imu = getattr(self._mini, "imu", None)
+        except Exception:  # noqa: BLE001
+            imu = None
+        shock_ev = self._imu_shock.process(imu, now)
+        if shock_ev is not None:
+            logger.info("IMU pickup/shake detected (%s); pausing motion briefly", shock_ev.detail)
+            self._handling_until = now + 0.8
+            self._choreo.pause_motion(0.8, now)
+            self._memory.update_context(last_event="picked_up_or_shaken")
+
+        # 3. Physical antenna button deflections.
+        try:
+            _, present_antennas = self._mini.get_current_joint_positions()
+        except Exception:  # noqa: BLE001
+            present_antennas = None
+        suppress_antennas = self._choreo.has_active_gesture() or now < self._handling_until
+        for ev in self._antenna_press.process(
+            present_antennas,
+            self._choreo.commanded_antennas(),
+            suppress=suppress_antennas,
+            now=now,
+        ):
+            if ev.kind == "antenna_left":
+                self._privacy_muted = not self._privacy_muted
+                logger.info("left antenna pressed: privacy mute=%s", self._privacy_muted)
+                if self._privacy_muted:
+                    with self._turn_lock:
+                        self._speaker.interrupt()
+                    self._barge.reset()
+                    self._choreo.cancel_gesture(now)
+                    self._choreo.set_mode(MUTED)
+                    self._memory.update_context(last_event="privacy_muted")
+                else:
+                    self._choreo.set_mode(IDLE)
+                    if self._camera is not None:
+                        self._camera.request_immediate()
+            elif ev.kind == "antenna_right":
+                if self._speaker.audible(now) and not self._gate_latched():
+                    logger.info("right antenna pressed while speaking: hard barge-in")
+                    self._begin_barge(now)
+                elif self._camera is not None:
+                    logger.info("right antenna pressed: inspecting with HD frame")
+                    self._camera.request_hd(now)
+                    self._choreo.trigger_gesture(GESTURE_CATALOG["inspect"], now)
+
+    def _process_mic(self) -> list[np.ndarray]:
+        """Read mic frames; run VAD, tiered barge-in, proprioception and posture."""
+        now_poll = time.monotonic()
+        self._poll_proprioception(now_poll)
         out = self._mic.read_frames()
+        if self._privacy_muted:
+            self._barge.reset()
+            self._choreo.set_mode(MUTED)
+            return []
         # A device read may return several frames. Approximate their capture
         # times instead of assigning the oldest frame a timestamp in the
         # future after a delayed device read.
         now = time.monotonic() - FRAME_S * max(0, len(out) - 1)
         for frame in out:
+            if now < self._handling_until:
+                self._barge.reset()
+                self._speaker.set_ducked(False)
+                now += FRAME_S
+                continue
             echo_active = self._speaker.echo_active(now)
             robot_turn_live = self._speaker.audible(now)
             voiced = self._detector.process(frame, now, floor_frozen=echo_active)
@@ -459,9 +593,19 @@ class Conversation:
                         echo_match=self._speaker.echo_match,
                     )
                     if decision is not None:
-                        self._begin_barge(now, decision=decision)
+                        if decision.tier == "soft":
+                            self._speaker.set_ducked(True)
+                            logger.info(
+                                "backchannel soft-duck started at %.0f ms (mic %.1f dB)",
+                                decision.evidence_ms,
+                                self._detector.last_db,
+                            )
+                        else:
+                            self._begin_barge(now, decision=decision)
+                self._speaker.set_ducked(self._barge.duck_active and not self._gate_latched())
             else:
                 self._barge.reset()
+                self._speaker.set_ducked(False)
             # Once a barge is latched, every voiced frame keeps force sticky.
             # While the robot is silent, ordinary user speech still drives
             # DoA/camera activity without creating an interruption.
@@ -614,6 +758,9 @@ class Conversation:
                     self._memory.append_assistant(clean_fragment)
             if was_latched and allowed:
                 logger.info("barge-in boundary complete: accepting new model response")
+            if caption and self._camera is not None and _VISUAL_DETAIL_CUE_RE.search(caption):
+                if self._camera.request_hd(now):
+                    logger.info("visual detail cue detected; scheduled one-shot HD frame")
             if clip is not None:
                 self._choreo.trigger_gesture(clip, now)
                 logger.info("gesture triggered by model: %s", clip.name)
@@ -630,13 +777,15 @@ class Conversation:
     @staticmethod
     def _log_vision_stats(scope: str, stats: VisionStats) -> None:
         logger.info(
-            "vision %s stats: captured=%d changed=%d published=%d selected=%d sent=%d failures=%d",
+            "vision %s stats: captured=%d changed=%d published=%d selected=%d "
+            "sent=%d hd=%d failures=%d",
             scope,
             stats.captured,
             stats.changed,
             stats.published,
             stats.selected,
             stats.sent,
+            stats.hd_sent,
             stats.failures,
         )
 

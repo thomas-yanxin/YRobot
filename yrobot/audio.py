@@ -384,9 +384,12 @@ class Speaker(threading.Thread):
     once local VAD qualifies a user interruption, old speech must not return.
     """
 
-    PREROLL_MIN, PREROLL_MAX = 0.25, 0.8
+    PREROLL_MIN, PREROLL_MAX = 0.15, 0.50
+    PREROLL_MAX_HOLD_S = 0.35
     BACKLOG_CAP_S = 1.2
     ECHO_TAIL_S = 0.25
+    DUCK_GAIN = 0.25
+    DUCK_RAMP_SAMPLES = 640
 
     def __init__(self, media) -> None:
         super().__init__(name="yrobot-speaker", daemon=True)
@@ -395,15 +398,20 @@ class Speaker(threading.Thread):
         self._epoch = 0
         self._flush_to = 0
         self._resampler = StreamResampler()
-        self._preroll = 0.3
+        self._preroll = 0.20
         self._pending: deque[np.ndarray] = deque()
         self._buffered_s = 0.0
+        self._first_pending_at: float | None = None
         self._pushed_until = 0.0  # monotonic time the device runs dry
         self._streaming = False  # preroll satisfied, turn is being played
         self._end_requested = False  # listen boundary seen for this turn
         self._turn_underrun = False
+        self._duck_target = 1.0
+        self._duck_current = 1.0
+        self._queued_audio_count = 0
         self._command_lock = threading.Lock()
         self._flush_event = threading.Event()
+        self._flush_pending = False
         self._flush_requested_at = 0.0
         self._flushed_epoch = 0
         self._flush_condition = threading.Condition()
@@ -422,7 +430,14 @@ class Speaker(threading.Thread):
     def play(self, epoch: int, pcm_24k: np.ndarray) -> None:
         with self._command_lock:
             if epoch == self._epoch:
+                self._queued_audio_count += 1
                 self._q.put(("audio", epoch, pcm_24k))
+
+    def set_ducked(self, ducked: bool, gain: float = DUCK_GAIN) -> None:
+        """Smoothly attenuate or restore speaker output for soft backchannels."""
+        target = max(0.05, min(1.0, float(gain))) if ducked else 1.0
+        with self._command_lock:
+            self._duck_target = target
 
     def interrupt(self) -> int:
         """Committed barge-in: advance the epoch and flush everything."""
@@ -432,6 +447,9 @@ class Speaker(threading.Thread):
             epoch = self._epoch
             requested_at = time.monotonic()
             self._flush_requested_at = requested_at
+            self._duck_target = 1.0
+            self._duck_current = 1.0
+            self._flush_pending = True
             self._flush_event.set()
             self._q.put(("flush", epoch, requested_at))
         with self._envelope_lock:
@@ -460,7 +478,18 @@ class Speaker(threading.Thread):
     def audible(self, now: float | None = None) -> bool:
         """A turn is live somewhere between queue and device."""
         now = time.monotonic() if now is None else now
-        return self._pushed_until - now > 0.02 or self._buffered_s > 0 or not self._q.empty()
+        if self._flush_pending:
+            return False
+        return (
+            self._pushed_until - now > 0.02
+            or self._buffered_s > 0
+            or self._has_queued_audio
+        )
+
+    @property
+    def _has_queued_audio(self) -> bool:
+        with self._command_lock:
+            return self._queued_audio_count > 0
 
     def echo_active(self, now: float | None = None) -> bool:
         """Whether audio or its acoustic room tail is active on the speaker."""
@@ -526,7 +555,11 @@ class Speaker(threading.Thread):
                     continue
                 if kind == "audio":
                     _, epoch, pcm = event
+                    with self._command_lock:
+                        self._queued_audio_count = max(0, self._queued_audio_count - 1)
                     if epoch == self.epoch:
+                        if not self._pending and self._first_pending_at is None:
+                            self._first_pending_at = time.monotonic()
                         self._pending.append(pcm)
                         self._buffered_s += len(pcm) / 24_000
                 elif kind == "end":
@@ -538,8 +571,13 @@ class Speaker(threading.Thread):
                 self._handle_flush()
                 continue
             if not self._streaming and self._pending:
-                if self._buffered_s >= self._preroll or self._end_requested:
+                held_long = (
+                    self._first_pending_at is not None
+                    and time.monotonic() - self._first_pending_at >= self.PREROLL_MAX_HOLD_S
+                )
+                if self._buffered_s >= self._preroll or self._end_requested or held_long:
                     self._streaming = True
+                    self._first_pending_at = None
             if self._streaming:
                 self._stream_pending()
                 if self._flush_event.is_set():
@@ -551,6 +589,7 @@ class Speaker(threading.Thread):
             flushed_at = self._flush_to
             req_at = self._flush_requested_at if requested_at is None else requested_at
             self._flush_event.clear()
+            self._flush_pending = False
         self._reset_turn(drain_queue=True, flushed_epoch=flushed_at)
         self._clear_device()
         if req_at:
@@ -575,14 +614,35 @@ class Speaker(threading.Thread):
     def _push(self, out: np.ndarray) -> None:
         """Push one 16 kHz block, recording its physical echo reference."""
         now = time.monotonic()
-        self._media.push_audio_sample(out)
+        scaled = self._apply_duck_gain(out)
+        self._media.push_audio_sample(scaled)
         start = max(self._pushed_until, now)
-        end = start + len(out) / 16_000
-        self._echo_matcher.record(start, out)
-        rms = float(np.sqrt(np.mean(np.square(out, dtype=np.float64)))) if len(out) else 0.0
+        end = start + len(scaled) / 16_000
+        self._echo_matcher.record(start, scaled)
+        rms = float(np.sqrt(np.mean(np.square(scaled, dtype=np.float64)))) if len(scaled) else 0.0
         with self._envelope_lock:
             self._energy_blocks.append((start, end, rms))
         self._pushed_until = end
+
+    def _apply_duck_gain(self, out: np.ndarray) -> np.ndarray:
+        with self._command_lock:
+            target = self._duck_target
+            start_gain = self._duck_current
+        if len(out) == 0 or (abs(start_gain - 1.0) <= 1e-6 and abs(target - 1.0) <= 1e-6):
+            return out
+        if abs(target - start_gain) <= 1e-6:
+            return (out * target).astype(np.float32, copy=False)
+        n = len(out)
+        ramp_n = min(n, self.DUCK_RAMP_SAMPLES)
+        step_frac = ramp_n / self.DUCK_RAMP_SAMPLES
+        end_gain = start_gain + (target - start_gain) * step_frac
+        gains = np.empty(n, dtype=np.float32)
+        gains[:ramp_n] = np.linspace(start_gain, end_gain, ramp_n, dtype=np.float32)
+        if ramp_n < n:
+            gains[ramp_n:] = end_gain
+        with self._command_lock:
+            self._duck_current = end_gain
+        return (out * gains).astype(np.float32, copy=False)
 
     def _check_turn_end(self) -> None:
         if self._pending:
@@ -627,12 +687,18 @@ class Speaker(threading.Thread):
                     keep.append(event)
             for event in keep:
                 self._q.put(event)
+            with self._command_lock:
+                self._queued_audio_count = sum(1 for ev in keep if ev[0] == "audio")
         self._pending.clear()
         self._buffered_s = 0.0
+        self._first_pending_at = None
         self._pushed_until = 0.0
         self._streaming = False
         self._end_requested = False
         self._turn_underrun = False
+        with self._command_lock:
+            self._duck_target = 1.0
+            self._duck_current = 1.0
         self._resampler.reset()
         with self._envelope_lock:
             self._energy_blocks.clear()

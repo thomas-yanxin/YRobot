@@ -58,13 +58,15 @@ def test_send_chunk_carries_input_id_and_exact_model_unit():
     client._send_lock = threading.Lock()
     client.send_chunk(
         np.zeros(16_000, np.float32),
-        jpeg=None,
+        jpeg=b"fake-jpg",
         force_listen=True,
         input_id="input-42",
+        max_slice_nums=4,
     )
     sent = client._ws.messages[0]
     assert sent["input"]["input_id"] == "input-42"
     assert sent["input"]["force_listen"] is True
+    assert sent["input"]["max_slice_nums"] == 4
 
 
 def test_send_chunk_rejects_partial_inference_unit():

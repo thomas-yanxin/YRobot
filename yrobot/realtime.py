@@ -100,9 +100,12 @@ def build_session_payload(
     Keeping protocol construction outside the socket lifecycle makes the
     video/voice contract directly testable without a gateway connection.
     """
+    config: dict = {"length_penalty": settings.length_penalty}
+    if settings.force_listen_count is not None:
+        config["force_listen_count"] = settings.force_listen_count
     payload: dict = {
         "system_prompt": system_prompt or settings.effective_system_prompt,
-        "config": {"length_penalty": settings.length_penalty},
+        "config": config,
     }
     voice = prepare_voice_payload(settings) if voice_payload is None else dict(voice_payload)
     if voice:
@@ -120,6 +123,7 @@ class Delta:
     response_id: str = ""
     input_id: str = ""
     metrics: dict = field(default_factory=dict)
+    usage: dict = field(default_factory=dict)
     received_at: float = field(default_factory=time.monotonic)
 
 
@@ -242,6 +246,8 @@ class RealtimeClient:
         jpeg: bytes | None,
         force_listen: bool,
         input_id: str,
+        *,
+        max_slice_nums: int = 1,
     ) -> None:
         """Send one complete one-second inference unit plus an optional frame."""
         if len(audio_16k) != UPLINK_UNIT_SAMPLES:
@@ -255,7 +261,7 @@ class RealtimeClient:
         }
         if jpeg is not None:
             payload["video_frames"] = [base64.b64encode(jpeg).decode()]
-            payload["max_slice_nums"] = 1
+            payload["max_slice_nums"] = max(1, int(max_slice_nums))
         if force_listen:
             payload["force_listen"] = True
         self._send({"type": "input.append", "input": payload})
@@ -378,6 +384,7 @@ def _parse_delta(event: dict) -> Delta:
         "response_id": event.get("response_id", ""),
         "input_id": event.get("input_id", ""),
         "metrics": dict(event.get("metrics") or {}),
+        "usage": dict(event.get("usage") or event.get("chunk_usage") or {}),
     }
     kind = event.get("kind", "")
     if kind == "audio":

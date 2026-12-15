@@ -63,26 +63,37 @@ def test_force_listen_stays_sticky_until_matching_ack():
     assert gate.chunk_force_listen() is False
 
 
-def test_new_user_speech_invalidates_an_earlier_listen_ack():
+def test_new_user_speech_invalidates_an_earlier_unidentified_listen_ack():
     gate = TurnGate()
     barge(gate, 1.0)
     send_force(gate, "forced-1", 1.05)
-    assert gate.model_listen(1.10, "forced-1") is True
+    assert gate.model_listen(1.10, "") is True
     gate.user_frame(True, False, 1.20)
     assert gate.model_audio(1.20 + QUIET_S + 0.1, "different-branch") is False
     send_force(gate, "forced-2", 1.20 + QUIET_S + 0.11)
     assert gate.model_listen(1.20 + QUIET_S + 0.12, "forced-1") is False
-    assert gate.model_listen(1.20 + QUIET_S + 0.13, "forced-2") is True
+    assert gate.model_listen(1.20 + QUIET_S + 0.13, "") is True
 
 
-def test_matching_force_then_listen_releases_new_answer_after_quiet():
+def test_matching_input_id_listen_immediately_opens_gate_for_fast_reply():
     gate = TurnGate()
     barge(gate, 1.0)
     send_force(gate, "forced-1", 1.05)
     assert gate.model_listen(1.10, "forced-1") is True
+    assert not gate.latched
+    assert not gate.chunk_force_listen()
+    # Even a fast reply arriving < QUIET_S after voice is admitted cleanly.
+    assert gate.model_audio(1.25, "new-answer") is True
+
+
+def test_unidentified_listen_waits_for_quiet_before_releasing():
+    gate = TurnGate()
+    barge(gate, 1.0)
+    send_force(gate, "forced-1", 1.05)
+    assert gate.model_listen(1.10, "") is True
     assert gate.model_audio(1.0 + QUIET_S - 0.01, "too-early") is False
     send_force(gate, "forced-2", 1.0 + QUIET_S + 0.02)
-    assert gate.model_listen(1.0 + QUIET_S + 0.05, "forced-2") is True
+    assert gate.model_listen(1.0 + QUIET_S + 0.05, "") is True
     assert gate.model_audio(1.0 + QUIET_S + 0.10, "new-answer") is True
     assert not gate.latched
 
@@ -138,12 +149,11 @@ def test_long_continuous_speech_does_not_timeout_when_acked():
             gate.user_frame(voiced=True, robot_audible=False, now=t)
             cap_t = t
             assert gate.timed_out(t) is False
-        input_id = f"forced-{sec}"
-        assert gate.chunk_force_listen() is True
-        gate.force_sent(input_id, t, captured_at=cap_t)
-        assert gate.model_listen(t + 0.08, input_id) is True
+        if gate.chunk_force_listen():
+            input_id = f"forced-{sec}"
+            gate.force_sent(input_id, t, captured_at=cap_t)
+            assert gate.model_listen(t + 0.08, "") is True
         assert gate.timed_out(t + 0.08) is False
-    # After final quiet period, new model output releases cleanly.
     assert gate.model_audio(t + QUIET_S + 0.1, "new-answer") is True
     assert not gate.latched
 
@@ -152,7 +162,7 @@ def test_timeout_triggers_after_unacked_cap_when_gateway_stops_acking():
     gate = TurnGate()
     barge(gate, 1.0)
     send_force(gate, "forced-1", 1.1)
-    assert gate.model_listen(1.2, "forced-1") is True
+    assert gate.model_listen(1.2, "") is True
     # Subsequent speech + forced send without ACK starts the unacked timer.
     gate.user_frame(True, False, 2.0)
     gate.force_sent("forced-2", 2.5, captured_at=2.0)
@@ -163,19 +173,19 @@ def test_timeout_triggers_after_unacked_cap_when_gateway_stops_acking():
     gate2 = TurnGate()
     barge(gate2, 1.0)
     send_force(gate2, "f1", 1.1)
-    assert gate2.model_listen(1.2, "f1") is True
+    assert gate2.model_listen(1.2, "") is True
     assert gate2.model_audio(1.3, "stale-early") is False  # before QUIET_S
     assert not gate2.timed_out(1.3 + LATCH_CAP_S - 0.05)
     assert gate2.timed_out(1.3 + LATCH_CAP_S + 0.01)
 
 
-def test_capture_time_causality_rejects_ack_if_voice_arrived_before_send():
+def test_capture_time_causality_rejects_unidentified_ack_if_voice_arrived_before_send():
     gate = TurnGate()
     barge(gate, 1.0)
     gate.user_frame(True, False, 1.52)  # voice frame after chunk capture (1.50)
     gate.force_sent("forced-1", 1.55, captured_at=1.50)
-    # Even though listen arrived after send_at (1.55), voice at 1.52 > captured_at 1.50.
-    assert gate.model_listen(1.60, "forced-1") is False
+    # Without input_id, voice at 1.52 > captured_at 1.50 rejects unidentified listen.
+    assert gate.model_listen(1.60, "") is False
     assert gate.chunk_force_listen() is True
 
 

@@ -128,8 +128,10 @@ class Settings:
     # near-end evidence spans this long (including the initial 200 ms window).
     barge_confirm_ms: int = 500
     barge_fast_confirm_ms: int = 140
+    barge_hard_confirm_ms: int = 360
     barge_fast_echo_similarity: float = 0.45
     barge_fast_unexplained_db: float = -36.0
+    force_listen_count: int | None = None
     head_tracking_weight: float = 0.4
     ref_audio_path: str | None = None
     tts_ref_audio_path: str | None = None
@@ -159,8 +161,17 @@ class Settings:
             raise ValueError("YROBOT_BARGE_UNEXPLAINED_DB must be between -120 and 0")
         if not 200 <= self.barge_confirm_ms <= 2000:
             raise ValueError("YROBOT_BARGE_CONFIRM_MS must be between 200 and 2000")
-        if not 60 <= self.barge_fast_confirm_ms <= self.barge_confirm_ms:
-            raise ValueError("YROBOT_BARGE_FAST_CONFIRM_MS must be between 60 and BARGE_CONFIRM_MS")
+        if not (
+            60
+            <= self.barge_fast_confirm_ms
+            <= self.barge_hard_confirm_ms
+            <= self.barge_confirm_ms
+        ):
+            raise ValueError(
+                "YROBOT_BARGE_FAST_CONFIRM_MS <= YROBOT_BARGE_HARD_CONFIRM_MS <= BARGE_CONFIRM_MS"
+            )
+        if self.force_listen_count is not None and self.force_listen_count < 0:
+            raise ValueError("YROBOT_FORCE_LISTEN_COUNT must be non-negative")
         if not 0.0 <= self.barge_fast_echo_similarity <= 1.0:
             raise ValueError("YROBOT_BARGE_FAST_ECHO_SIMILARITY must be between 0 and 1")
         if not -120.0 <= self.barge_fast_unexplained_db <= 0.0:
@@ -222,8 +233,14 @@ class Settings:
             barge_unexplained_db=_num("YROBOT_BARGE_UNEXPLAINED_DB", -42.0, env),
             barge_confirm_ms=int(_num("YROBOT_BARGE_CONFIRM_MS", 500, env)),
             barge_fast_confirm_ms=int(_num("YROBOT_BARGE_FAST_CONFIRM_MS", 140, env)),
+            barge_hard_confirm_ms=int(_num("YROBOT_BARGE_HARD_CONFIRM_MS", 360, env)),
             barge_fast_echo_similarity=_num("YROBOT_BARGE_FAST_ECHO_SIMILARITY", 0.45, env),
             barge_fast_unexplained_db=_num("YROBOT_BARGE_FAST_UNEXPLAINED_DB", -36.0, env),
+            force_listen_count=(
+                None
+                if _opt_str("YROBOT_FORCE_LISTEN_COUNT", env) is None
+                else int(_num("YROBOT_FORCE_LISTEN_COUNT", 0, env))
+            ),
             head_tracking_weight=_num("YROBOT_HEAD_TRACKING_WEIGHT", 0.4, env),
             ref_audio_path=_opt_str("YROBOT_REF_AUDIO_PATH", env),
             tts_ref_audio_path=_opt_str("YROBOT_TTS_REF_AUDIO_PATH", env),

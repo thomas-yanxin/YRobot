@@ -51,16 +51,36 @@ def _run(
     return decision, match_index
 
 
-def test_clear_near_end_speech_takes_fast_path():
+def test_clear_near_end_speech_takes_fast_soft_then_hard_path():
     detector = BargeDetector(BargeConfig())
-    decision, _ = _run(
+    # First 7 frames (140 ms): soft duck tier without hard commit.
+    decision_soft, _ = _run(
         detector,
         [EchoMatch(similarity=0.2, unexplained_db=-32.0)],
-        frames=12,
+        frames=7,
     )
-    assert decision is not None
-    assert decision.path == "fast"
-    assert 120 <= decision.evidence_ms <= 160
+    assert decision_soft is not None
+    assert decision_soft.path == "fast"
+    assert decision_soft.tier == "soft"
+    assert detector.duck_active is True
+
+    # Continuing to 18 frames (360 ms) promotes to hard commit.
+    decision_hard = None
+    for index in range(7, 19):
+        decision_hard = detector.process(
+            _speech_frame(index),
+            voiced=True,
+            raw_streak=index + 1,
+            now=index * 0.02,
+            echo_match=lambda _cand, _now: EchoMatch(similarity=0.2, unexplained_db=-32.0),
+        )
+        if decision_hard is not None:
+            break
+    assert decision_hard is not None
+    assert decision_hard.path == "fast"
+    assert decision_hard.tier == "hard"
+    assert 340 <= decision_hard.evidence_ms <= 380
+    assert detector.duck_active is False
 
 
 def test_weak_double_talk_uses_safe_confirmation():
@@ -131,6 +151,7 @@ def test_crisp_plosive_speech_with_moderate_crest_takes_fast_path():
         )
     assert decision is not None
     assert decision.path == "fast"
+    assert decision.tier == "soft"
 
 
 def test_impulsive_knock_above_crest_ceiling_is_blocked_from_fast_path():

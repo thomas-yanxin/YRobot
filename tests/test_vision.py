@@ -178,6 +178,57 @@ def test_idle_camera_skips_shrink_jpeg_until_heartbeat(monkeypatch):
         camera.join(timeout=2)
 
 
+def test_motion_stillness_blocks_blurred_idle_scene_triggers(monkeypatch):
+    monkeypatch.setattr(vision_module, "shrink_jpeg", lambda frame, **kw: b"jpeg")
+    frames = [
+        np.full((64, 64, 3), 50, np.uint8),
+        np.full((64, 64, 3), 200, np.uint8),
+    ]
+
+    class SwitchingMedia:
+        def __init__(self):
+            self.idx = 0
+
+        def get_frame(self):
+            f = frames[min(self.idx, 1)]
+            self.idx += 1
+            return f
+
+    still_flag = [True]
+    cam = LatestCamera(
+        SwitchingMedia(),
+        active=lambda now: False,
+        capture_period_s=0.02,
+        idle_heartbeat_s=5.0,
+        is_still=lambda: still_flag[0],
+    )
+    assert cam._capture(1.0) is True
+    assert cam.take_latest() == b"jpeg"
+    still_flag[0] = False
+    # Moving head prevents false scene-change upload during idle.
+    assert cam._capture(1.1) is False
+    assert cam.take_latest() is None
+
+
+def test_request_hd_emits_single_sliced_frame_on_cooldown():
+    pytest.importorskip("cv2")
+    frame = np.full((720, 1280, 3), 120, np.uint8)
+
+    class StaticMedia:
+        def get_frame(self):
+            return frame
+
+    cam = LatestCamera(StaticMedia(), active=lambda now: True, hd_cooldown_s=8.0)
+    assert cam.request_hd(now=10.0, slices=4) is True
+    assert cam._capture(10.1) is True
+    captured = cam.take_latest_frame()
+    assert captured is not None
+    assert captured.hd is True
+    assert captured.max_slice_nums == 4
+    # Cooldown rejects immediate second HD request.
+    assert cam.request_hd(now=12.0, slices=4) is False
+
+
 def test_idle_camera_detects_gradual_luminance_drift(monkeypatch):
     if vision_module.cv2 is None:
         monkeypatch.setattr(vision_module, "cv2", object())

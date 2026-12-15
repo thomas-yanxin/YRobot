@@ -30,6 +30,7 @@ EXPECTED_GESTURES = {
     "look_up",
     "look_down",
     "dance",
+    "inspect",
 }
 
 
@@ -245,3 +246,32 @@ def test_no_problem_does_not_trigger_shake():
     director = GestureDirector()
     _, clip = director.feed_text("No problem, I can help.", now=0.0)
     assert clip is None or clip.name != "shake"
+
+
+def test_negation_guard_blocks_trapped_intent_cues():
+    director = GestureDirector(min_gap_s=0.0)
+    for text in ("别摇头了，认真听我说。", "不要低头，看前方。", "不用跳舞了，聊会儿天。"):
+        director.reset_turn()
+        _, clip = director.feed_text(text, now=1.0)
+        assert clip is None
+
+
+def test_recorded_move_preserves_full_6dof_xy_translation():
+    from reachy_mini.utils import create_head_pose
+
+    class TranslationMove:
+        duration = 1.0
+
+        def evaluate(self, t: float):
+            u = math.sin(math.pi * t)
+            return (
+                create_head_pose(x=24.0 * u, y=-18.0 * u, z=10.0 * u, mm=True),
+                np.array([0.0, 0.0]),
+                0.0,
+            )
+
+    clip = RecordedMoveClip("lean", TranslationMove())
+    mid = clip.evaluate(0.5)
+    assert math.isclose(mid.x, 0.024, abs_tol=1e-4)
+    assert math.isclose(mid.y, -0.018, abs_tol=1e-4)
+    assert math.isclose(mid.z, 0.010, abs_tol=1e-4)

@@ -75,3 +75,14 @@ def test_conversation_memory_evicts_oldest_turns_over_max_chars():
     assert len(tail) <= 20
     assert "first" not in tail
     assert "second turn text" in tail
+
+
+def test_conversation_memory_carries_physical_context_on_rollover():
+    memory = ConversationMemory()
+    memory.append_assistant("我在看这个杯子。")
+    memory.mark_turn_end()
+    memory.update_context(face_present=True, gaze_deg=18.0, last_event="face_enter")
+
+    prompt = memory.prompt("base")
+    assert "user_face=present, head_yaw_deg=18, recent_event=face_enter." in prompt
+    assert "Your recent spoken output was: 我在看这个杯子。" in prompt

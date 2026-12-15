@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 
 _MAX_TAG_LEN = 64
 _EXPLICIT_TAG_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不要|不用|不需要|没必要|千万别|一点也不觉得|一点也不|别|并非|不是|"
+    r"don['’]t\s+|do\s+not\s+|never\s+|stop\s+|not\s+)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _wrap(angle: float) -> float:
@@ -23,7 +28,7 @@ def _wrap(angle: float) -> float:
 
 @dataclass(frozen=True)
 class GestureOffset:
-    """Relative pose and antenna offsets added on top of Choreographer motion."""
+    """Relative 6-DOF pose and antenna offsets added on top of Choreographer motion."""
 
     roll: float = 0.0
     pitch: float = 0.0
@@ -31,6 +36,8 @@ class GestureOffset:
     z: float = 0.0
     antennas: tuple[float, float] = (0.0, 0.0)
     body_yaw: float = 0.0
+    x: float = 0.0
+    y: float = 0.0
 
 
 def scale_offset(offset: GestureOffset, factor: float) -> GestureOffset:
@@ -42,6 +49,8 @@ def scale_offset(offset: GestureOffset, factor: float) -> GestureOffset:
         z=offset.z * factor,
         antennas=(offset.antennas[0] * factor, offset.antennas[1] * factor),
         body_yaw=offset.body_yaw * factor,
+        x=offset.x * factor,
+        y=offset.y * factor,
     )
 
 
@@ -54,6 +63,8 @@ def add_offsets(a: GestureOffset, b: GestureOffset) -> GestureOffset:
         z=a.z + b.z,
         antennas=(a.antennas[0] + b.antennas[0], a.antennas[1] + b.antennas[1]),
         body_yaw=a.body_yaw + b.body_yaw,
+        x=a.x + b.x,
+        y=a.y + b.y,
     )
 
 
@@ -109,6 +120,7 @@ def _curious_fn(t: float) -> GestureOffset:
         yaw=0.12 * sway,
         z=0.004 * sway,
         antennas=(0.22 * sway, -0.08 * sway),
+        x=0.012 * sway,
     )
 
 
@@ -121,6 +133,7 @@ def _excited_fn(t: float) -> GestureOffset:
         z=0.010 * bounce,
         antennas=(0.35 * bounce, -0.35 * bounce),
         body_yaw=0.10 * sway,
+        y=0.010 * sway,
     )
 
 
@@ -155,6 +168,7 @@ def _empathy_fn(t: float) -> GestureOffset:
         pitch=0.10 * hold,
         z=-0.005 * hold,
         antennas=(-0.14 * hold, -0.14 * hold),
+        x=0.010 * hold,
     )
 
 
@@ -205,11 +219,23 @@ def _dance_fn(t: float) -> GestureOffset:
         z=0.010 * beat,
         antennas=(0.38 * beat, -0.38 * beat),
         body_yaw=0.18 * hip,
+        y=0.014 * groove,
+    )
+
+
+def _inspect_fn(t: float) -> GestureOffset:
+    hold = math.sin(math.pi * t / 1.2)
+    return GestureOffset(
+        pitch=-0.04 * hold,
+        z=0.003 * hold,
+        antennas=(0.20 * hold, 0.20 * hold),
+        x=0.018 * hold,
     )
 
 
 GESTURE_CATALOG: dict[str, GestureClip] = {
     "dance": GestureClip("dance", duration=2.4, priority=90, fn=_dance_fn),
+    "inspect": GestureClip("inspect", duration=1.2, priority=85, fn=_inspect_fn),
     "look_left": GestureClip("look_left", duration=1.4, priority=80, fn=_look_left_fn),
     "look_right": GestureClip("look_right", duration=1.4, priority=80, fn=_look_right_fn),
     "look_up": GestureClip("look_up", duration=1.4, priority=80, fn=_look_up_fn),
@@ -227,8 +253,8 @@ GESTURE_CATALOG: dict[str, GestureClip] = {
 # -- RecordedMove adapter ---------------------------------------------------
 
 
-def _pose_to_rpyz(pose: np.ndarray) -> tuple[float, float, float, float]:
-    """Decompose a 4x4 homogeneous head pose into ``(roll, pitch, yaw, z)``."""
+def _pose_to_xyz_rpy(pose: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    """Decompose a 4x4 homogeneous head pose into ``(x, y, z, roll, pitch, yaw)``."""
     mat = np.asarray(pose, dtype=float)
     if mat.shape != (4, 4):
         raise ValueError(f"Expected 4x4 head pose matrix, got {mat.shape}")
@@ -240,7 +266,7 @@ def _pose_to_rpyz(pose: np.ndarray) -> tuple[float, float, float, float]:
     else:
         roll = math.atan2(float(mat[2, 1]), float(mat[2, 2]))
         yaw = math.atan2(float(mat[1, 0]), float(mat[0, 0]))
-    return roll, pitch, yaw, float(mat[2, 3])
+    return float(mat[0, 3]), float(mat[1, 3]), float(mat[2, 3]), roll, pitch, yaw
 
 
 class RecordedMoveClip(GestureClip):
@@ -249,7 +275,7 @@ class RecordedMoveClip(GestureClip):
     def __init__(self, name: str, move: Any, *, priority: int = 55) -> None:
         duration = max(0.0, float(move.duration))
         head0, ant0, body0 = move.evaluate(0.0)
-        r0, p0, y0, z0 = _pose_to_rpyz(head0)
+        x0, y0, z0, r0, p0, yw0 = _pose_to_xyz_rpy(head0)
         ant0_l = float(ant0[0])
         ant0_r = float(ant0[1])
         body0_f = float(body0)
@@ -257,14 +283,16 @@ class RecordedMoveClip(GestureClip):
         def _sample(t: float) -> GestureOffset:
             t_clamped = max(0.0, min(duration, t))
             head_t, ant_t, body_t = move.evaluate(t_clamped)
-            rt, pt, yt, zt = _pose_to_rpyz(head_t)
+            xt, yt, zt, rt, pt, ywt = _pose_to_xyz_rpy(head_t)
             return GestureOffset(
                 roll=_wrap(rt - r0),
                 pitch=_wrap(pt - p0),
-                yaw=_wrap(yt - y0),
+                yaw=_wrap(ywt - yw0),
                 z=zt - z0,
                 antennas=(float(ant_t[0]) - ant0_l, float(ant_t[1]) - ant0_r),
                 body_yaw=_wrap(float(body_t) - body0_f),
+                x=xt - x0,
+                y=yt - y0,
             )
 
         super().__init__(name=name, duration=duration, priority=priority, fn=_sample)
@@ -460,6 +488,13 @@ class GestureDirector:
                     continue
                 match = pattern.search(window)
                 if match is None:
+                    continue
+                prefix_start = max(0, match.start() - 12)
+                prefix_text = window[prefix_start : match.start()]
+                if _NEGATION_PREFIX_RE.search(prefix_text) and not (
+                    name == "empathy" and "别难过" in match.group(0)
+                ):
+                    max_blocked_end = max(max_blocked_end, match.end())
                     continue
                 if self._can_trigger(clip, now):
                     self._record_trigger(clip, now)

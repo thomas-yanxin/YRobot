@@ -390,3 +390,34 @@ def test_speaker_echo_active_tail_and_speech_envelope():
     # Interrupt immediately clears speech_envelope.
     speaker.interrupt()
     assert speaker.speech_envelope(now) == 0.0
+
+
+def test_speaker_soft_duck_ramps_smoothly_and_releases():
+    media = FakeMedia()
+    speaker = Speaker(media)
+    block = np.ones(1600, np.float32) * 0.8
+    speaker.set_ducked(True, gain=0.25)
+    speaker._push(block)
+    pushed = media.pushed[-1]
+    assert float(np.mean(np.abs(pushed[-100:]))) < 0.25
+    speaker.set_ducked(False)
+    speaker._push(block)
+    speaker._push(block)
+    assert float(np.mean(np.abs(media.pushed[-1][-100:]))) > 0.75
+
+
+def test_speaker_releases_short_first_chunk_within_max_hold():
+    media = FakeMedia()
+    speaker = Speaker(media)
+    speaker._preroll = 0.50
+    speaker.PREROLL_MAX_HOLD_S = 0.05
+    speaker.start()
+    try:
+        speaker.play(speaker.epoch, np.ones(2400, np.float32) * 0.3)  # 0.10 s < 0.50 s preroll
+        deadline = time.monotonic() + 0.5
+        while not media.pushed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert media.pushed
+    finally:
+        speaker.close()
+        speaker.join(timeout=2)

@@ -29,6 +29,7 @@ class BargeConfig:
     unexplained_db: float = -42.0
     confirm_ms: int = 500
     fast_confirm_ms: int = 140
+    hard_confirm_ms: int = 360
     fast_echo_similarity: float = 0.45
     fast_unexplained_db: float = -36.0
 
@@ -40,28 +41,38 @@ class BargeDecision:
     decided_at: float
     evidence_ms: float
     match: EchoMatch
+    tier: str = "hard"
 
 
 class BargeDetector:
     """Qualify a continuous raw-VAD run as playback echo or near-end voice."""
 
     def __init__(self, config: BargeConfig) -> None:
-        if not 60 <= config.fast_confirm_ms <= config.confirm_ms:
-            raise ValueError("fast barge confirmation must be between 60 ms and safe confirmation")
+        if not 60 <= config.fast_confirm_ms <= config.hard_confirm_ms <= config.confirm_ms:
+            raise ValueError(
+                "barge confirmation must satisfy fast <= hard <= safe between 60 ms and confirm_ms"
+            )
         self._config = config
         self._frames: deque[np.ndarray] = deque(maxlen=SAFE_WINDOW_FRAMES)
         self._frames_since_match = 0
         self._quiet_frames = 0
         self._safe_evaluated = False
+        self._soft_emitted = False
         self._run_onset_at: float | None = None
         self._near_end_started_at: float | None = None
         self._near_end_onset_at: float | None = None
+
+    @property
+    def duck_active(self) -> bool:
+        """Whether near-end speech currently warrants soft local attenuation."""
+        return self._soft_emitted
 
     def reset(self) -> None:
         self._frames.clear()
         self._frames_since_match = 0
         self._quiet_frames = 0
         self._safe_evaluated = False
+        self._soft_emitted = False
         self._run_onset_at = None
         self._near_end_started_at = None
         self._near_end_onset_at = None
@@ -97,7 +108,14 @@ class BargeDetector:
             return None
         first_match = len(self._frames) == fast_frames
         first_safe_match = len(self._frames) == SAFE_WINDOW_FRAMES and not self._safe_evaluated
-        if not first_match and not first_safe_match and self._frames_since_match < RECHECK_FRAMES:
+        hard_frames = math.ceil(self._config.hard_confirm_ms / (FRAME_S * 1000.0))
+        if (
+            not first_match
+            and not first_safe_match
+            and not (self._soft_emitted and evidence_ms + 1e-6 >= self._config.hard_confirm_ms)
+            and self._frames_since_match < RECHECK_FRAMES
+            and len(self._frames) < hard_frames
+        ):
             return None
 
         self._frames_since_match = 0
@@ -106,8 +124,21 @@ class BargeDetector:
         candidate = np.concatenate(tuple(self._frames))
         match = echo_match(candidate, now)
         if self._fast_confidence(candidate, match):
+            if evidence_ms + 1e-6 < self._config.hard_confirm_ms:
+                if self._soft_emitted:
+                    return None
+                self._soft_emitted = True
+                return BargeDecision(
+                    path="fast",
+                    tier="soft",
+                    onset_at=self._run_onset_at,
+                    decided_at=now,
+                    evidence_ms=evidence_ms,
+                    match=match,
+                )
             decision = BargeDecision(
                 path="fast",
+                tier="hard",
                 onset_at=self._run_onset_at,
                 decided_at=now,
                 evidence_ms=evidence_ms,

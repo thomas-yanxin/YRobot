@@ -137,6 +137,9 @@ def test_interrupted_multi_branch_output_waits_for_force_listen_boundary():
     conversation._on_delta(
         Delta(kind="listen", input_id="forced-input", received_at=started + 0.10)
     )
+    assert not conversation._gate.latched
+    end_event = conversation._speaker._q.get_nowait()
+    assert end_event[0] == "end"
     conversation._on_delta(
         Delta(
             kind="audio",
@@ -365,3 +368,90 @@ def test_planned_rotation_skips_reconnect_delay(monkeypatch):
     conversation.run()
 
     assert wait_calls == []
+
+
+def test_backchannel_soft_ducks_without_barge_then_promotes_if_sustained(monkeypatch):
+    conversation = _conversation_without_hardware()
+    t_now = [time.monotonic()]
+    conversation._speaker._pushed_until = t_now[0] + 5.0
+    t_sig = np.arange(320, dtype=np.float32) / 16_000
+    speech_frame = (0.08 * np.sin(2 * np.pi * 440 * t_sig)).astype(np.float32)
+    conversation._mic.read_frames = lambda: [speech_frame]
+    monkeypatch.setattr("yrobot.main.time.monotonic", lambda: t_now[0])
+    monkeypatch.setattr(conversation._detector, "process", lambda f, t, floor_frozen: True)
+    monkeypatch.setattr(
+        conversation._speaker,
+        "echo_match",
+        lambda c, t: __import__("yrobot.audio", fromlist=["EchoMatch"]).EchoMatch(
+            similarity=0.1, unexplained_db=-25.0
+        ),
+    )
+
+    # Run 7 frames (140 ms): triggers soft duck without killing playback or latching TurnGate.
+    for _ in range(7):
+        t_now[0] += 0.02
+        conversation._detector._streak += 1
+        conversation._process_mic()
+    assert conversation._speaker._duck_target < 0.5
+    assert not conversation._gate.latched
+    assert conversation._speaker.epoch == 0
+
+    # Continue to 19 frames (380 ms): promotes to hard barge, clears speaker, latches TurnGate.
+    for _ in range(12):
+        t_now[0] += 0.02
+        conversation._detector._streak += 1
+        conversation._process_mic()
+    assert conversation._gate.latched
+    assert conversation._speaker.epoch == 1
+    assert conversation._speaker._duck_target == 1.0
+
+
+def test_visual_detail_cue_schedules_one_shot_hd_frame():
+    conversation = _conversation_without_hardware()
+    scheduled = []
+    conversation._camera = type(
+        "FakeCam",
+        (),
+        {"request_hd": staticmethod(lambda now, slices=4: scheduled.append(slices) or True)},
+    )()
+    conversation._on_delta(
+        Delta(kind="text", text="我有点看不太清，让我仔细看看。", received_at=5.0)
+    )
+    assert scheduled == [4]
+
+
+def test_left_and_right_antenna_press_actions():
+    conversation = _conversation_without_hardware()
+    conversation._mini.get_current_joint_positions = lambda: ([0.0] * 7, [0.45, 0.17])
+    conversation._mini.get_tracked_face = lambda wait=False: None
+    t0 = time.monotonic()
+    for t in (t0, t0 + 0.12):
+        conversation._last_proprioception_poll = -1e9
+        conversation._poll_proprioception(t)
+    assert conversation._privacy_muted is True
+    assert conversation._choreo._mode == "muted"
+
+    # Toggle mute off via second left press.
+    conversation._last_proprioception_poll = -1e9
+    conversation._mini.get_current_joint_positions = lambda: ([0.0] * 7, [0.17, 0.17])
+    conversation._poll_proprioception(t0 + 0.20)
+    conversation._mini.get_current_joint_positions = lambda: ([0.0] * 7, [0.45, 0.17])
+    for t in (t0 + 1.0, t0 + 1.12):
+        conversation._last_proprioception_poll = -1e9
+        conversation._poll_proprioception(t)
+    assert conversation._privacy_muted is False
+
+    # Right antenna press while silent requests HD look and inspect gesture.
+    hd_calls = []
+    conversation._camera = type(
+        "FakeCam",
+        (),
+        {"request_hd": staticmethod(lambda now, slices=4: hd_calls.append(now) or True)},
+    )()
+    conversation._mini.get_current_joint_positions = lambda: ([0.0] * 7, [0.17, 0.55])
+    for t in (t0 + 2.0, t0 + 2.12):
+        conversation._last_proprioception_poll = -1e9
+        conversation._poll_proprioception(t)
+    assert len(hd_calls) == 1
+    assert conversation._choreo._active_gesture is not None
+    assert conversation._choreo._active_gesture[0].name == "inspect"
